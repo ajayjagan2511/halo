@@ -16,7 +16,7 @@ DataLoader workers gather frozen n-gram rows while the GPUs train on earlier bat
 
 ## Result
 
-**5.8834 → 8.6895 samples/s/GPU (+47.69%)** on the one measured point. We used EP2, four examples per GPU, prompt and completion caps of 512 and 6,144, and seed 42. Each rate is the median of three launches covering updates 6–20 of 20. [All launches and training checks](qualification/README.md) · [Article](qualification/space/index.html).
+**5.8834 → 8.6895 samples/s/GPU (+47.69%)** on the one measured point. We used EP2, four examples per GPU, prompt and completion caps of 512 and 6,144, and seed 42. Each rate is the median of three launches covering updates 6–20 of 20. [All launches and training checks](qualification/README.md) · [Live article](https://huggingface.co/spaces/ajayjagan2511/halo-qwen4-offline-grpo) · [Archived article](qualification/space/index.html).
 
 ## How to reproduce
 
@@ -29,7 +29,7 @@ bash /tmp/qwen4-run.sh
 
 ## Reuse and limitations
 
-We built on White Circle Halo and used Qwen4 and UltraFeedback. Only text offline GRPO was measured. Median peak allocated memory changed by +0.11 GiB and reserved by +7.74 GiB. Median first-step gradient norm changed by +2.43%. Time to the first step increased by 0.092 s. Long-run convergence and bitwise GPU equivalence are unverified. The opt-in fixed-NB FLA check failed an FP32 backward comparison. A separate FSDP2 test stopped during model copy. [Test coverage](qualification/README.md#additional-validation).
+We built on White Circle Halo and used Qwen4 and UltraFeedback. Only text offline GRPO was measured. Median peak allocated memory changed by +0.11 GiB and reserved by +7.74 GiB. Median first-step gradient norm changed by +2.43%. Time to the first step increased by 0.092 s. Long-run convergence and bitwise GPU equivalence are unverified. The opt-in fixed-NB FLA check failed an FP32 backward comparison. Three general LoRA or FSDP2 checks stopped when copying a model after a CUDA forward. [Test coverage](qualification/README.md#additional-validation).
 
 ## Acknowledgment
 

@@ -1,0 +1,29 @@
+{
+  "case": "adamw",
+  "side": "release",
+  "file": "optimizers/test_adamw_bf16.py",
+  "args": [],
+  "rc": 0,
+  "seconds": 145.563810698,
+  "valid": true,
+  "payload": {
+    "status": "pass",
+    "checks": {
+      "dtypes": true,
+      "vs_baselines": true,
+      "mixed_dtypes": true,
+      "weight_decay_groups": true,
+      "sr_removes_second_moment_bias": true,
+      "sr_removes_second_moment_bias_eager": true,
+      "exp_avg_stays_nearest": true,
+      "step_advances_the_version_counter": true,
+      "weight_cache_follows_every_optimizer_step": true,
+      "deferred_grad_scale_matches_prescaled_grads": true,
+      "deferred_grad_scale_is_consumed_once_and_cleared_by_zero_grad": true,
+      "state_dict_roundtrip": true,
+      "restore_replays_the_rounding": true
+    },
+    "metrics": {}
+  },
+  "diagnostic_ok": true
+}

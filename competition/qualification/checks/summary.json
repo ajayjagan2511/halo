@@ -1,0 +1,256 @@
+{
+  "head": "54892d0aab1ce564a48fed83bce15478fb624620",
+  "base": "f46dfdbb0bd1217101ed308fd449485d0602d01e",
+  "records": [
+    {
+      "case": "fla-base",
+      "side": "base",
+      "file": "kernels/test_fla_l2norm_constant_nb.py",
+      "args": [],
+      "rc": 0,
+      "seconds": 204.709594495,
+      "valid": true,
+      "payload": {
+        "status": "pass",
+        "checks": {
+          "stock_compiles_per_bucket": true,
+          "one_binary_and_one_pick": true,
+          "values_match_stock": true,
+          "negative_control": true
+        },
+        "metrics": {}
+      },
+      "diagnostic_ok": true
+    },
+    {
+      "case": "fla-release",
+      "side": "release",
+      "file": "kernels/test_fla_l2norm_constant_nb.py",
+      "args": [],
+      "rc": 1,
+      "seconds": 200.725743522,
+      "valid": false,
+      "payload": {
+        "status": "fail",
+        "checks": {
+          "stock_compiles_per_bucket": true,
+          "one_binary_and_one_pick": true,
+          "values_match_stock": false,
+          "negative_control": true
+        },
+        "metrics": {}
+      },
+      "diagnostic_ok": true
+    },
+    {
+      "case": "residual-qwen4",
+      "side": "release",
+      "file": "kernels/test_gated_residual_kernels.py",
+      "args": [
+        "--shapes",
+        "qwen4"
+      ],
+      "rc": 0,
+      "seconds": 18.62702963600003,
+      "valid": true,
+      "payload": {
+        "status": "pass",
+        "checks": {
+          "qwen4_matches_fp64[torch.float32]": true,
+          "qwen4_matches_fp64[torch.bfloat16]": true,
+          "qwen4_matches_fp64[torch.float16]": true,
+          "qwen4_no_compile_after_warm_up": true
+        },
+        "metrics": {}
+      },
+      "diagnostic_ok": true
+    },
+    {
+      "case": "sparse-core",
+      "side": "release",
+      "file": "kernels/test_block_sparse_attention.py",
+      "args": [],
+      "rc": 1,
+      "seconds": 128.62115004099996,
+      "valid": false,
+      "payload": {
+        "status": "fail",
+        "checks": {
+          "matches_fp64[group-2-torch.bfloat16]": true,
+          "matches_fp64[group-12-torch.bfloat16]": true,
+          "matches_fp64[group-3-torch.bfloat16]": true,
+          "matches_fp64[group-1-torch.bfloat16]": true,
+          "matches_tiled[sparse-one-document-torch.bfloat16]": true,
+          "matches_tiled[sparse-packed-torch.bfloat16]": true,
+          "matches_tiled[sparse-packed-two-rows-torch.bfloat16]": true,
+          "matches_tiled[sparse-right-padded-torch.bfloat16]": true,
+          "matches_tiled[sparse-left-padded-torch.bfloat16]": true,
+          "matches_tiled[sparse-short-documents-torch.bfloat16]": true,
+          "matches_tiled[dense-one-document-torch.bfloat16]": true,
+          "matches_tiled[dense-packed-torch.bfloat16]": true,
+          "matches_tiled[dense-packed-two-rows-torch.bfloat16]": true,
+          "matches_tiled[dense-right-padded-torch.bfloat16]": true,
+          "matches_tiled[dense-left-padded-torch.bfloat16]": true,
+          "matches_tiled[dense-short-documents-torch.bfloat16]": true,
+          "left_padding[torch.bfloat16]": true,
+          "right_padding[torch.bfloat16]": true,
+          "empty_selections[torch.bfloat16]": true,
+          "lora[torch.bfloat16]": true,
+          "matches_fp64[group-2-torch.float16]": true,
+          "matches_fp64[group-12-torch.float16]": true,
+          "matches_fp64[group-3-torch.float16]": true,
+          "matches_fp64[group-1-torch.float16]": true,
+          "matches_tiled[sparse-one-document-torch.float16]": true,
+          "matches_tiled[sparse-packed-torch.float16]": true,
+          "matches_tiled[sparse-packed-two-rows-torch.float16]": true,
+          "matches_tiled[sparse-right-padded-torch.float16]": true,
+          "matches_tiled[sparse-left-padded-torch.float16]": true,
+          "matches_tiled[sparse-short-documents-torch.float16]": true,
+          "matches_tiled[dense-one-document-torch.float16]": true,
+          "matches_tiled[dense-packed-torch.float16]": true,
+          "matches_tiled[dense-packed-two-rows-torch.float16]": true,
+          "matches_tiled[dense-right-padded-torch.float16]": true,
+          "matches_tiled[dense-left-padded-torch.float16]": true,
+          "matches_tiled[dense-short-documents-torch.float16]": true,
+          "left_padding[torch.float16]": true,
+          "right_padding[torch.float16]": true,
+          "empty_selections[torch.float16]": true,
+          "lora[torch.float16]": true,
+          "negative_controls": true,
+          "checkpointing[reentrant=True]": true,
+          "checkpointing[reentrant=False]": true,
+          "no_compile_after_warm_up": true,
+          "no_warm_up_compiles_in_a_step": true,
+          "finalizing_warms": true,
+          "model[packed]": true,
+          "model[padded]": true,
+          "model_checkpointing[reentrant=True]": true,
+          "model_checkpointing[reentrant=False]": true,
+          "model_fsdp2": false,
+          "model_negative_control": true,
+          "determinism": true,
+          "repeatability": true
+        },
+        "metrics": {}
+      },
+      "diagnostic_ok": true
+    },
+    {
+      "case": "moe-permute",
+      "side": "release",
+      "file": "kernels/test_moe_permute.py",
+      "args": [],
+      "rc": 0,
+      "seconds": 13.883083340999974,
+      "valid": true,
+      "payload": {
+        "status": "pass",
+        "checks": {
+          "weighted_unpermute_matches_index_add[torch.float32-517x8x2816]": true,
+          "weighted_unpermute_matches_index_add[torch.float32-64x4x100]": true,
+          "weighted_unpermute_matches_index_add[torch.float32-33x8x1025]": true,
+          "weighted_unpermute_matches_index_add[torch.bfloat16-517x8x2816]": true,
+          "weighted_unpermute_matches_index_add[torch.bfloat16-64x4x100]": true,
+          "weighted_unpermute_matches_index_add[torch.bfloat16-33x8x1025]": true,
+          "weighted_unpermute_takes_strided_inputs": true,
+          "weights_needing_no_grad_keep_no_expert_outputs[torch.float32]": true,
+          "weights_needing_no_grad_keep_no_expert_outputs[torch.bfloat16]": true,
+          "gather_reduce_sums_only_real_rows": true,
+          "gather_reduce_takes_a_strided_weight": true,
+          "empty_dispatch": true,
+          "one_compile_serves_every_row_count": true,
+          "one_backward_compile_serves_every_gradient_row_stride": true
+        },
+        "metrics": {}
+      },
+      "diagnostic_ok": true
+    },
+    {
+      "case": "grouped-mm",
+      "side": "release",
+      "file": "kernels/test_grouped_mm_empty_groups.py",
+      "args": [],
+      "rc": 0,
+      "seconds": 18.44567834399993,
+      "valid": true,
+      "payload": {
+        "status": "pass",
+        "checks": {
+          "forward_matches_the_per_expert_loop": true,
+          "empty_expert_gets_an_allocated_all_zero_weight_gradient": true,
+          "gradients_match_the_per_expert_loop": true,
+          "single_expert_holding_every_token": true,
+          "int64_offsets_normalized_by_the_wrapper": true,
+          "precision_dispatch_survives_empty_groups": true,
+          "zero_total_tokens_with_a_broadcast_grad": true
+        },
+        "metrics": {}
+      },
+      "diagnostic_ok": true
+    },
+    {
+      "case": "adamw",
+      "side": "release",
+      "file": "optimizers/test_adamw_bf16.py",
+      "args": [],
+      "rc": 0,
+      "seconds": 145.563810698,
+      "valid": true,
+      "payload": {
+        "status": "pass",
+        "checks": {
+          "dtypes": true,
+          "vs_baselines": true,
+          "mixed_dtypes": true,
+          "weight_decay_groups": true,
+          "sr_removes_second_moment_bias": true,
+          "sr_removes_second_moment_bias_eager": true,
+          "exp_avg_stays_nearest": true,
+          "step_advances_the_version_counter": true,
+          "weight_cache_follows_every_optimizer_step": true,
+          "deferred_grad_scale_matches_prescaled_grads": true,
+          "deferred_grad_scale_is_consumed_once_and_cleared_by_zero_grad": true,
+          "state_dict_roundtrip": true,
+          "restore_replays_the_rounding": true
+        },
+        "metrics": {}
+      },
+      "diagnostic_ok": true
+    },
+    {
+      "case": "residual-core",
+      "side": "release",
+      "file": "kernels/test_gated_residual_kernels.py",
+      "args": [],
+      "rc": 1,
+      "seconds": 102.40633016600009,
+      "valid": false,
+      "payload": {
+        "status": "fail",
+        "checks": {
+          "matches_fp64[torch.float32]": true,
+          "matches_fp64[torch.bfloat16]": true,
+          "matches_fp64[torch.float16]": true,
+          "trained_and_frozen": true,
+          "unserved_modules": true,
+          "negative_controls": true,
+          "repeatable": true,
+          "eager_forms": true,
+          "no_compile_after_warm_up": true,
+          "no_warm_up_compiles_in_a_step": true,
+          "inject_is_mix_at_identity": true,
+          "model[packed]": true,
+          "model[padded]": true,
+          "lora": false,
+          "checkpointing[reentrant=True]": true,
+          "checkpointing[reentrant=False]": true,
+          "fsdp2": false,
+          "finalizing_warms": true
+        },
+        "metrics": {}
+      },
+      "diagnostic_ok": true
+    }
+  ],
+  "elapsed_s": 839.2979226440001
+}

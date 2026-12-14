@@ -1,6 +1,6 @@
 # Matched Qwen4 measurements
 
-[Article](space/index.html) · [Launch table](launches.csv) · [Step distribution](distribution.csv) · [Paired steps](matched-steps.csv) · [All updates](steps.csv) · [Startup and memory](operations.md) · [Operational measurements](paired-operations.csv)
+[Live article](https://huggingface.co/spaces/ajayjagan2511/halo-qwen4-offline-grpo) · [Archived article](space/index.html) · [Launch table](launches.csv) · [Step distribution](distribution.csv) · [Paired steps](matched-steps.csv) · [All updates](steps.csv) · [Startup and memory](operations.md) · [Operational measurements](paired-operations.csv)
 
 We ran a custom offline GRPO point on one pair of NVIDIA B200 GPUs using Halo 1.3.1. There is no Qwen4 row in the reference kit at this base. These are our measurements. White Circle measures the submitted code separately.
 
@@ -64,10 +64,10 @@ The [single-B200 test results](gpu-checks.json) come from a separate job on the 
 | Suite | Result | Interpretation |
 |---|---|---|
 | Block sparse attention, Qwen4 shapes | 21 checks passed | One document, packed, left padding, right padding and warm-up coverage |
-| FLA L2 normalization, fixed NB | 3 passed, 1 failed | The stock comparison reported relative error 0.545177 on one FP32 row with tolerance 0.000001. The assertion does not distinguish forward from backward. |
+| FLA L2 normalization, fixed NB | 3 passed, 1 failed | Comparing the option off and on gave a relative error of 0.545177 on one FP32 row with tolerance 0.000001. The assertion does not distinguish forward from backward. |
 | General block sparse attention | Timed out | The job reached its time allowance before the suite emitted a verdict. |
 
-The test compares the same revision with the option off and on. Its “stock” arm does not check out upstream Halo. The FLA suite sets `HALO_FLA_L2NORM_FIXED_NB` explicitly. The training command does not request that option and the code defaults to off. The runtime environment value was not recorded. The first job timed out before the residual, permutation, grouped matrix multiplication and AdamW tests. The full multi-GPU suite was outside this check.
+Both sides of this first FLA check used the candidate revision. The FLA suite sets `HALO_FLA_L2NORM_FIXED_NB` explicitly. The training command does not request that option and the code defaults to off. The runtime environment value was not recorded. The first job timed out before the residual, permutation, grouped matrix multiplication and AdamW tests. The full multi-GPU suite was outside this check.
 
 The 16 changed CPU test files on Linux ARM yielded 426 passed, seven skipped and five failed. Two packed-attention gradient checks exceeded tolerance by the same amounts on both revisions. Three cases required uncached Ling or Ring model configs on both. The seven skips also needed remote fixtures. This local run used CPU Torch and a compatible NumPy 2.3.5 overlay. The wider local conventions run also had dependency, fixture and numerical failures, including a GPT-OSS gradient check reproduced on stock.
 
@@ -79,4 +79,23 @@ The separate single-B200 comparison found the fixed-NB flag unset and effectivel
 
 - [Stock suite](checks/fla-base.json) passed. [Release suite](checks/fla-release.json) passed three of four checks. The strict test fails on the one-row FP32 backward result with relative error 0.389717, reference norm 2.136e-7 and absolute L2 difference 8.323e-8. A further diagnostic found another relative mismatch at 65,536 rows. The prior job had already flagged the one-row check.
 - [Launch replays](checks/fla-release-diagnostics.json) reproduced both paths bit-for-bit. The one-row forward output and a separate independent-gradient backward comparison were identical. With the same chosen launch settings, changing NB alone gave identical results. With different launch settings, the test gradient can change even on [official Halo](checks/fla-base-diagnostics.json). The test sets the upstream gradient equal to the normalized input's source. This leaves a near-zero true gradient, which makes the relative check highly sensitive to rounding.
-- The official assertion and threshold are unchanged. All Qwen4 sparse checks and [four Qwen4 residual checks](checks/residual-qwen4.json) passed. The focused registry, Liger and normalization CPU rerun passed 161 with seven skipped. The broader CPU issues are documented in the timing evidence. The [general sparse suite](checks/sparse-core.json) passed 53 of 54 checks. The FSDP2 case stopped before projection when copying a model containing an event. It cannot establish FSDP2 parity.
+- The official assertion and threshold are unchanged. All Qwen4 sparse checks and [four Qwen4 residual checks](checks/residual-qwen4.json) passed. The focused registry, Liger and normalization CPU rerun passed 161 with seven skipped. The broader CPU issues are documented in the timing evidence. The [general sparse suite](checks/sparse-core.json) passed 53 of 54 checks. The FSDP2 case stopped during model copying, before testing numerical parity.
+
+All completed commands from the follow-up appear below.
+
+| Test | Exit | Time (s) | Result |
+|---|---:|---:|---|
+| [fla-base](checks/fla-base.json) | 0 | 204.7 | pass |
+| [fla-release](checks/fla-release.json) | 1 | 200.7 | fail |
+| [residual-qwen4](checks/residual-qwen4.json) | 0 | 18.6 | pass |
+| [sparse-core](checks/sparse-core.json) | 1 | 128.6 | fail |
+| [moe-permute](checks/moe-permute.json) | 0 | 13.9 | pass |
+| [grouped-mm](checks/grouped-mm.json) | 0 | 18.4 | pass |
+| [adamw](checks/adamw.json) | 0 | 145.6 | pass |
+| [residual-core](checks/residual-core.json) | 1 | 102.4 | fail |
+
+## Copying a model after a CUDA forward
+
+The [general residual suite](checks/residual-core.json) passed 16 of 18 checks. Its LoRA and FSDP2 cases and the general sparse FSDP2 case all tried to copy a model after a CUDA forward. The host n-gram table retains a CUDA event for transfer synchronization. Python cannot deep-copy that event. This is a limitation of the submitted implementation. The measured EP2 command does not exercise this operation.
+
+An experimental change gave each clone fresh transfer buffers and an independent event. With that change the general sparse suite passed 54 of 54 checks on one B200. The spending guard stopped the subsequent residual rerun before it returned a result. The change is outside this submission and its six training measurements.

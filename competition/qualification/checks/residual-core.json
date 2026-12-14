@@ -1,0 +1,34 @@
+{
+  "case": "residual-core",
+  "side": "release",
+  "file": "kernels/test_gated_residual_kernels.py",
+  "args": [],
+  "rc": 1,
+  "seconds": 102.40633016600009,
+  "valid": false,
+  "payload": {
+    "status": "fail",
+    "checks": {
+      "matches_fp64[torch.float32]": true,
+      "matches_fp64[torch.bfloat16]": true,
+      "matches_fp64[torch.float16]": true,
+      "trained_and_frozen": true,
+      "unserved_modules": true,
+      "negative_controls": true,
+      "repeatable": true,
+      "eager_forms": true,
+      "no_compile_after_warm_up": true,
+      "no_warm_up_compiles_in_a_step": true,
+      "inject_is_mix_at_identity": true,
+      "model[packed]": true,
+      "model[padded]": true,
+      "lora": false,
+      "checkpointing[reentrant=True]": true,
+      "checkpointing[reentrant=False]": true,
+      "fsdp2": false,
+      "finalizing_warms": true
+    },
+    "metrics": {}
+  },
+  "diagnostic_ok": true
+}
