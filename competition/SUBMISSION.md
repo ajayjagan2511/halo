@@ -12,15 +12,15 @@
 
 ## What changed and why
 
-DataLoader workers prefetch frozen n-grams during training. Eligible experts skip padding. The output head scores only completion targets and restores the padded loss layout. Batched optimizer operations reduce launches.
+Measure activation costs to reduce recomputation. Prefetch frozen n-grams, skip eligible MoE padding, score completion targets and batch optimizer operations.
 
 ## Result
 
-- EP2, 2 B200s, batch 4/GPU, 512-token prompt cap, 6,144-token completion cap, seed 42. Median of three launches per revision (steps 6–20) improved from **5.8834 to 8.6895 samples/s/GPU (+47.69%)**. [Evidence](qualification/README.md) · [Article](https://huggingface.co/spaces/ajayjagan2511/halo-qwen4-offline-grpo)
+- EP2, 2 B200s, batch 4/GPU, 512-token prompt cap, 6,144-token completion cap, seed 42. Median of three launches per revision (steps 6–20) improved from **4.4143 to 7.2780 samples/s/GPU (+64.87%)**. [Evidence](qualification/README.md) · [Article](https://huggingface.co/spaces/ajayjagan2511/halo-qwen4-offline-grpo)
 
 ## How to reproduce
 
-Run from each checkout root on two B200s in Halo Blackwell 1.3.1. Allow 5 minutes per launch.
+Run from each checkout root on two B200s in Halo Blackwell 1.3.1. Allow 9 minutes cold.
 
 <details>
 <summary>Measured command</summary>
@@ -104,7 +104,7 @@ Nothing beyond [Halo](https://github.com/whitecircle/halo/tree/f46dfdbb0bd121710
 
 ## Limits
 
-Text only. Peak memory rose 0.11 GiB allocated and 7.74 GiB reserved. First step slowed by 0.092 s. Long-run convergence remains unverified. [Validation](qualification/README.md#additional-validation) found optional fixed-NB and model-copy failures.
+Text only. Peak memory rose 8.08 GiB allocated and 9.95 GiB reserved. First step slowed by 0.401 s. Long-run convergence remains unverified. [Validation](qualification/README.md#additional-validation) found optional fixed-NB and model-copy failures.
 
 ## Acknowledgment
 

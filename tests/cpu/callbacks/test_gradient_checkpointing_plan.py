@@ -1018,5 +1018,225 @@ def test_adaptive_microbatch_gc_observe_peak_spans_grad_accum_into_step_two(monk
     assert adaptive._base_peak_bytes == 135
 
 
+def test_adaptive_microbatch_gc_mean_recompute_handles_outliers_and_high_memory_models(monkeypatch):
+    """Mean per-layer recompute avoids letting one outlier layer over-price all layers, while staying uncapped so
+    genuinely high-memory models are never under-priced below their measured footprint."""
+    monkeypatch.setattr(plan_callback, "rank_max", lambda values: list(values))
+    monkeypatch.setattr(plan_callback, "is_global_main_process", lambda: False)
+
+    class _FakeProbe:
+        def __init__(self, deltas, layer_input, head_peak, backward_peak):
+            self.recompute_deltas = list(deltas)
+            self.layer_input_bytes = layer_input
+            self._reading = StepMemory(
+                peak=backward_peak,
+                head_phase_peak=head_peak,
+                backward_peak=backward_peak,
+                layer_recompute_bytes=max(deltas),
+                layer_input_bytes=layer_input,
+                reserved_peak=backward_peak,
+                non_torch_bytes=0,
+            )
+            self.closed = False
+
+        def mark_backward_end(self):
+            pass
+
+        def close(self):
+            self.closed = True
+            return self._reading
+
+    def _run_case(deltas: list[int], *, head_peak: int, backward_peak: int, total_mem: int, tokens: int = 1000):
+        layers = [SimpleNamespace(gradient_checkpointing=True) for _ in range(len(deltas))]
+        adaptive = object.__new__(AdaptiveMicrobatchGC)
+        adaptive._model = None
+        adaptive._layers = layers
+        adaptive._num_layers = len(layers)
+        adaptive._policies = candidate_policies(len(layers))
+        adaptive._ep_group_size = 2
+        adaptive._reader = MemoryReader(
+            lambda: head_peak,
+            lambda: backward_peak,
+            lambda: backward_peak,
+            lambda: None,
+            lambda: 0,
+        )
+        adaptive._calibrated = False
+        adaptive._track_peak = True
+        adaptive._base_peak_bytes = backward_peak
+        adaptive._head_phase_peak_bytes = 0
+        adaptive._backward_peak_bytes = 0
+        adaptive._head_delta_bytes = 0
+        adaptive._max_recompute_bytes = 0
+        adaptive._calibration_tokens = 0
+        adaptive._total_device_bytes = total_mem
+        adaptive._active_policy = None
+        adaptive._probe = _FakeProbe(deltas, layer_input=10_000, head_peak=head_peak, backward_peak=backward_peak)
+        adaptive._probe_tokens = tokens
+        adaptive._probe_alloc_before = head_peak - 10 * 1024**3
+        adaptive._measured_per_tok_samples = []
+        adaptive._bytes_per_tok_per_layer = 131_072  # 128 KB/tok fallback heuristic
+
+        adaptive.observe_peak()
+        assert adaptive._probe is None
+        policy = adaptive.prepare_microbatch(tokens, global_step=2)
+        return adaptive, policy
+
+    # Case 1: 39 layers at 100 KB/tok + 1 outlier layer at 2500 KB/tok (plus 10 KB layer_input).
+    # Mean net delta = 160 KB/tok -> * 1.05 = 168 KB/tok (not 2500 KB/tok).
+    # Activation base = head_phase_peak (110 GiB) vs 85% of 180 GiB = 153 GiB -> 43 GiB headroom.
+    # 40 layers * 1000 tok * 168 KB = ~6.41 GiB <= 43 GiB -> policy=0 (off).
+    gib = 1024**3
+    outlier_deltas = [100_000 * 1000 + 10_000] * 39 + [2_500_000 * 1000 + 10_000]
+    adaptive_outlier, policy_outlier = _run_case(
+        outlier_deltas, head_peak=110 * gib, backward_peak=136 * gib, total_mem=180 * gib
+    )
+    assert adaptive_outlier._bytes_per_tok_per_layer == int(160_000 * 1.05)
+    assert adaptive_outlier._head_phase_peak_bytes == 110 * gib
+    assert policy_outlier == CHECKPOINTING_OFF
+
+    # Case 2: High-memory model where EVERY layer needs 500 KB/tok net (> 128 KB/tok heuristic).
+    # Must stay uncapped at 500_000 * 1.05 = 525_000 B/tok/layer so tight headroom keeps checkpointing active.
+    high_deltas = [500_000 * 1000 + 10_000] * 40
+    # 40 * 1000 * 525_000 = 21 GB (~19.56 GiB). With 13 GiB headroom, must NOT turn GC off.
+    adaptive_high, policy_high = _run_case(
+        high_deltas, head_peak=140 * gib, backward_peak=146 * gib, total_mem=180 * gib
+    )
+    assert adaptive_high._bytes_per_tok_per_layer == int(500_000 * 1.05)
+    assert policy_high > CHECKPOINTING_OFF
+
+
+def _non_reentrant_checkpoint_early_stops() -> bool:
+    """True when PyTorch's process-wide checkpoint early-stop is enabled (the default)."""
+    calls = []
+
+    def fn(x):
+        h = x + 1
+        a = h * h
+        calls.append("after_a")
+        b = (a + 1) * (a + 1)
+        calls.append("after_b")
+        return a, b
+
+    x = torch.ones(2, requires_grad=True)
+    a, _ = torch.utils.checkpoint.checkpoint(fn, x, use_reentrant=False)
+    calls.clear()
+    a.sum().backward()
+    return "after_b" not in calls
+
+
+def test_adaptive_microbatch_gc_probe_scoped_to_microbatch_on_exit_exception_and_grad_accum(monkeypatch):
+    """Step 2's StepMemoryProbe is bounded to each calibration microbatch: wrappers and checkpoint early-stop are
+    restored immediately after observe_peak() (two-step exit), after cleanup_probe() (exception), and across
+    gradient_accumulation_steps > 1."""
+    monkeypatch.setattr(plan_callback, "rank_max", lambda values: list(values))
+    monkeypatch.setattr(plan_callback, "is_global_main_process", lambda: False)
+
+    # 1. Two-step exit + grad_accum=2: wrappers and early-stop are restored right after each microbatch.
+    tracker = _LiveBytes()
+    model = _enabled("moe")
+    optimizer = _optimizer(model)
+    original_funcs = [layer._gradient_checkpointing_func for layer in plan_layers(model)]
+    adaptive = AdaptiveMicrobatchGC(model, ep_group_size=1, reader=_reader(tracker))
+    adaptive._total_device_bytes = 2**40
+    assert adaptive.active is True
+    assert _non_reentrant_checkpoint_early_stops() is True
+
+    # Step 1 (global_step=0): 2 accumulated microbatches, no probe installed.
+    for micro in range(2):
+        assert adaptive.prepare_microbatch(SEQ, global_step=0) == 1
+        assert adaptive._probe is None
+        with tracker:
+            ids = torch.randint(0, VOCAB, (1, SEQ), generator=torch.Generator().manual_seed(micro))
+            (model(input_ids=ids, labels=ids).loss / 2).backward()
+        adaptive.observe_peak()
+    optimizer.step()
+    optimizer.zero_grad(set_to_none=True)
+
+    # Step 2 (global_step=1): 2 accumulated microbatches, each bounded by its own probe + immediate restore.
+    for micro in range(2):
+        assert adaptive.prepare_microbatch(SEQ, global_step=1) == 1
+        assert adaptive._probe is not None
+        with tracker:
+            ids = torch.randint(0, VOCAB, (1, SEQ), generator=torch.Generator().manual_seed(10 + micro))
+            (model(input_ids=ids, labels=ids).loss / 2).backward()
+        adaptive.observe_peak()
+        assert adaptive._probe is None
+        assert [layer._gradient_checkpointing_func for layer in adaptive._layers] == original_funcs
+        assert _non_reentrant_checkpoint_early_stops() is True
+    optimizer.step()
+    optimizer.zero_grad(set_to_none=True)
+    assert len(adaptive._measured_per_tok_samples) == 2 * LAYERS
+
+    # Step 3 (global_step=2): calibrates from stored measurements without needing a live probe.
+    assert adaptive.prepare_microbatch(SEQ, global_step=2) == CHECKPOINTING_OFF
+    assert adaptive._probe is None
+    assert adaptive._calibrated is True
+    assert adaptive._bytes_per_tok_per_layer > 0
+    assert adaptive._head_phase_peak_bytes > 0
+    assert all(getattr(layer._gradient_checkpointing_func, "_ep_scoped", False) for layer in adaptive._layers)
+
+    # 2. Exception during Step 2: cleanup_probe() restores wrappers and early-stop immediately.
+    model_err = _enabled("moe")
+    orig_err = [layer._gradient_checkpointing_func for layer in plan_layers(model_err)]
+    adaptive_err = AdaptiveMicrobatchGC(model_err, ep_group_size=1, reader=_reader(_LiveBytes()))
+    assert adaptive_err.prepare_microbatch(SEQ, global_step=1) == 1
+    assert adaptive_err._probe is not None
+    assert _non_reentrant_checkpoint_early_stops() is False
+    adaptive_err.cleanup_probe()
+    assert adaptive_err._probe is None
+    assert [layer._gradient_checkpointing_func for layer in adaptive_err._layers] == orig_err
+    assert _non_reentrant_checkpoint_early_stops() is True
+
+    # 3. Interrupt inside observe_peak() -> mark_backward_end(): finally block still closes probe and propagates.
+    model_int = _enabled("moe")
+    orig_int = [layer._gradient_checkpointing_func for layer in plan_layers(model_int)]
+    adaptive_int = AdaptiveMicrobatchGC(model_int, ep_group_size=1, reader=_reader(_LiveBytes()))
+    assert adaptive_int.prepare_microbatch(SEQ, global_step=1) == 1
+    assert adaptive_int._probe is not None
+    assert _non_reentrant_checkpoint_early_stops() is False
+    with (
+        mock.patch.object(adaptive_int._probe, "mark_backward_end", side_effect=KeyboardInterrupt),
+        pytest.raises(KeyboardInterrupt),
+    ):
+        adaptive_int.observe_peak()
+    assert adaptive_int._probe is None
+    assert [layer._gradient_checkpointing_func for layer in adaptive_int._layers] == orig_int
+    assert _non_reentrant_checkpoint_early_stops() is True
+
+
+@pytest.mark.parametrize(
+    ("capacity_mib", "expected_policy"),
+    [(43, 1), (80, CHECKPOINTING_OFF)],
+    ids=["tight_43MiB_stays_full_gc", "roomy_80MiB_turns_gc_off"],
+)
+def test_adaptive_microbatch_gc_short_to_long_growth_protects_tight_and_relaxes_roomy(
+    monkeypatch, capacity_mib, expected_policy
+):
+    """BF16 CPU ledger 128 -> 512 token jump: protects a tight 43 MiB device by staying fully checkpointed, while
+    still relaxing to CHECKPOINTING_OFF on a roomy 80 MiB device."""
+    monkeypatch.setattr(plan_callback, "rank_max", lambda values: list(values))
+    monkeypatch.setattr(plan_callback, "is_global_main_process", lambda: False)
+
+    mib = 1024**2
+    capacity_bytes = capacity_mib * mib
+    tracker = _LiveBytes()
+    model = _enabled("moe").to(torch.bfloat16)
+    optimizer = _optimizer(model)
+    adaptive = AdaptiveMicrobatchGC(model, ep_group_size=1, reader=_reader(tracker))
+    adaptive._total_device_bytes = capacity_bytes
+
+    def _run_step(step_idx: int, seq: int, seed: int) -> tuple[int, int]:
+        policy = adaptive.prepare_microbatch(seq, global_step=step_idx)
+        peak = _train_step(model, optimizer, tracker, adaptive.observe_peak, seed=seed, batch=1, seq=seq)
+        return policy, peak
+
+    assert _run_step(0, 128, seed=11)[0] == 1
+    assert _run_step(1, 128, seed=12)[0] == 1
+    policy_step3, peak_step3 = _run_step(2, 512, seed=13)
+    assert policy_step3 == expected_policy
+    assert peak_step3 <= capacity_bytes, (capacity_mib, policy_step3, peak_step3 / mib)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

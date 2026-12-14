@@ -1,26 +1,26 @@
 {
   "1-head": {
-    "wall": 288.245842106,
-    "commit": "871fff50f233b3b480e439e58dc0ff9618282b35"
+    "wall": 502.927869983,
+    "commit": "4cca3cfbd666c87b1b7ea8b39bfca25d0cd89ae7"
   },
   "1-base": {
-    "wall": 191.18174817699997,
+    "wall": 244.86632044399994,
     "commit": "f46dfdbb0bd1217101ed308fd449485d0602d01e"
   },
   "2-base": {
-    "wall": 94.98518664699998,
+    "wall": 110.88296577100004,
     "commit": "f46dfdbb0bd1217101ed308fd449485d0602d01e"
   },
   "2-head": {
-    "wall": 92.133996475,
-    "commit": "871fff50f233b3b480e439e58dc0ff9618282b35"
+    "wall": 104.62272348199997,
+    "commit": "4cca3cfbd666c87b1b7ea8b39bfca25d0cd89ae7"
   },
   "3-head": {
-    "wall": 89.69434236999996,
-    "commit": "871fff50f233b3b480e439e58dc0ff9618282b35"
+    "wall": 106.99340428799997,
+    "commit": "4cca3cfbd666c87b1b7ea8b39bfca25d0cd89ae7"
   },
   "3-base": {
-    "wall": 90.402531953,
+    "wall": 113.1659721609999,
     "commit": "f46dfdbb0bd1217101ed308fd449485d0602d01e"
   }
 }

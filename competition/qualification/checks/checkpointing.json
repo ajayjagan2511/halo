@@ -1,0 +1,185 @@
+{
+  "focused_cpu": [
+    {
+      "id": "tests/cpu/callbacks/test_gradient_checkpointing_plan.py::test_one_checkpointed_step_predicts_every_relaxed_policy_and_numerics_do_not_move[dense]",
+      "outcome": "passed",
+      "phase": "call"
+    },
+    {
+      "id": "tests/cpu/callbacks/test_gradient_checkpointing_plan.py::test_one_checkpointed_step_predicts_every_relaxed_policy_and_numerics_do_not_move[moe]",
+      "outcome": "passed",
+      "phase": "call"
+    },
+    {
+      "id": "tests/cpu/callbacks/test_gradient_checkpointing_plan.py::test_one_checkpointed_step_predicts_every_relaxed_policy_and_numerics_do_not_move[moe_aux]",
+      "outcome": "passed",
+      "phase": "call"
+    },
+    {
+      "id": "tests/cpu/callbacks/test_gradient_checkpointing_plan.py::test_the_prediction_holds_under_gradient_accumulation[dense]",
+      "outcome": "passed",
+      "phase": "call"
+    },
+    {
+      "id": "tests/cpu/callbacks/test_gradient_checkpointing_plan.py::test_the_prediction_holds_under_gradient_accumulation[moe]",
+      "outcome": "passed",
+      "phase": "call"
+    },
+    {
+      "id": "tests/cpu/callbacks/test_gradient_checkpointing_plan.py::test_the_backward_peak_keeps_the_optimizer_phase_out_of_the_relaxed_prediction",
+      "outcome": "passed",
+      "phase": "call"
+    },
+    {
+      "id": "tests/cpu/callbacks/test_gradient_checkpointing_plan.py::test_policy_switch_keeps_the_scoped_checkpoint_function_hf_re_enable_drops",
+      "outcome": "passed",
+      "phase": "call"
+    },
+    {
+      "id": "tests/cpu/callbacks/test_gradient_checkpointing_plan.py::test_a_layer_count_no_policy_divides_prices_what_the_switch_checkpoints",
+      "outcome": "passed",
+      "phase": "call"
+    },
+    {
+      "id": "tests/cpu/callbacks/test_gradient_checkpointing_plan.py::test_the_plan_counts_and_sets_the_text_decoder_layers_on_every_family[moe/qwen4_exp_text]",
+      "outcome": "passed",
+      "phase": "call"
+    },
+    {
+      "id": "tests/cpu/callbacks/test_gradient_checkpointing_plan.py::test_the_plan_counts_and_sets_the_text_decoder_layers_on_every_family[moe/qwen4_moe_text]",
+      "outcome": "passed",
+      "phase": "call"
+    },
+    {
+      "id": "tests/cpu/callbacks/test_gradient_checkpointing_plan.py::test_the_plan_counts_and_sets_the_text_decoder_layers_on_every_family[vlm/qwen4_exp]",
+      "outcome": "passed",
+      "phase": "call"
+    },
+    {
+      "id": "tests/cpu/callbacks/test_gradient_checkpointing_plan.py::test_the_plan_counts_and_sets_the_text_decoder_layers_on_every_family[vlm/qwen4_moe]",
+      "outcome": "passed",
+      "phase": "call"
+    },
+    {
+      "id": "tests/cpu/callbacks/test_gradient_checkpointing_plan.py::test_adaptive_microbatch_gc_observe_peak_spans_grad_accum_into_step_two",
+      "outcome": "passed",
+      "phase": "call"
+    },
+    {
+      "id": "tests/cpu/callbacks/test_gradient_checkpointing_plan.py::test_adaptive_microbatch_gc_mean_recompute_handles_outliers_and_high_memory_models",
+      "outcome": "passed",
+      "phase": "call"
+    },
+    {
+      "id": "tests/cpu/callbacks/test_gradient_checkpointing_plan.py::test_adaptive_microbatch_gc_probe_scoped_to_microbatch_on_exit_exception_and_grad_accum",
+      "outcome": "passed",
+      "phase": "call"
+    },
+    {
+      "id": "tests/cpu/callbacks/test_gradient_checkpointing_plan.py::test_adaptive_microbatch_gc_short_to_long_growth_protects_tight_and_relaxes_roomy[tight_43MiB_stays_full_gc]",
+      "outcome": "passed",
+      "phase": "call"
+    },
+    {
+      "id": "tests/cpu/callbacks/test_gradient_checkpointing_plan.py::test_adaptive_microbatch_gc_short_to_long_growth_protects_tight_and_relaxes_roomy[roomy_80MiB_turns_gc_off]",
+      "outcome": "passed",
+      "phase": "call"
+    },
+    {
+      "id": "tests/cpu/callbacks/test_qwen4_offline_steps.py::test_peak_collection_spans_the_first_optimizer_update[1]",
+      "outcome": "passed",
+      "phase": "call"
+    },
+    {
+      "id": "tests/cpu/callbacks/test_qwen4_offline_steps.py::test_peak_collection_spans_the_first_optimizer_update[2]",
+      "outcome": "passed",
+      "phase": "call"
+    },
+    {
+      "id": "tests/cpu/callbacks/test_qwen4_offline_steps.py::test_peak_collection_spans_the_first_optimizer_update[4]",
+      "outcome": "passed",
+      "phase": "call"
+    },
+    {
+      "id": "tests/cpu/callbacks/test_qwen4_offline_steps.py::test_router_payload_uses_the_current_step[widths0]",
+      "outcome": "passed",
+      "phase": "call"
+    },
+    {
+      "id": "tests/cpu/callbacks/test_qwen4_offline_steps.py::test_router_payload_uses_the_current_step[widths1]",
+      "outcome": "passed",
+      "phase": "call"
+    },
+    {
+      "id": "tests/cpu/callbacks/test_qwen4_offline_steps.py::test_router_payload_uses_the_current_step[widths2]",
+      "outcome": "passed",
+      "phase": "call"
+    },
+    {
+      "id": "tests/cpu/grpo/test_compact_qwen4.py::test_qwen4_compact_head[16-False]",
+      "outcome": "passed",
+      "phase": "call"
+    },
+    {
+      "id": "tests/cpu/grpo/test_compact_qwen4.py::test_qwen4_compact_head[16-True]",
+      "outcome": "passed",
+      "phase": "call"
+    },
+    {
+      "id": "tests/cpu/grpo/test_compact_qwen4.py::test_qwen4_compact_head[2048-False]",
+      "outcome": "passed",
+      "phase": "call"
+    },
+    {
+      "id": "tests/cpu/grpo/test_compact_qwen4.py::test_qwen4_compact_head[2048-True]",
+      "outcome": "passed",
+      "phase": "call"
+    }
+  ],
+  "trainer_cleanup": [
+    {
+      "case": "end",
+      "original": 1,
+      "wrappers": 0,
+      "unrelated": 1,
+      "guard": null,
+      "detached": true,
+      "error": "",
+      "measurements": 8,
+      "after_manual": 1
+    },
+    {
+      "case": "body_error",
+      "original": 1,
+      "wrappers": 0,
+      "unrelated": 1,
+      "guard": null,
+      "detached": true,
+      "error": "during forward",
+      "measurements": 0,
+      "after_manual": 1
+    },
+    {
+      "case": "accumulation",
+      "original": 1,
+      "wrappers": 0,
+      "unrelated": 1,
+      "guard": null,
+      "detached": true,
+      "error": "",
+      "measurements": 16,
+      "after_manual": 1
+    },
+    {
+      "case": "read_interrupt",
+      "original": 1,
+      "wrappers": 0,
+      "unrelated": 1,
+      "guard": null,
+      "detached": true,
+      "error": "during measurement",
+      "measurements": 0,
+      "after_manual": 1
+    }
+  ]
+}

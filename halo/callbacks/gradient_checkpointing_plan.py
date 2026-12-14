@@ -111,6 +111,16 @@ class StepMemoryProbe:
         """Take the peak of the step's forwards and backwards, before the optimizer step allocates its own."""
         self._backward_peak = self._reader.peak()
 
+    @property
+    def recompute_deltas(self) -> list[int]:
+        """Per-layer allocation deltas recorded during backward recompute."""
+        return self._recompute
+
+    @property
+    def layer_input_bytes(self) -> int:
+        """Storage size in bytes of the most recently observed checkpointed layer input."""
+        return self._layer_input
+
     def close(self) -> StepMemory | None:
         """Restore the checkpoint functions; the step's reading, or None when no layer recomputed (nothing
         checkpointed)."""
@@ -392,8 +402,10 @@ def build_gradient_checkpointing_plan_callback(
 
 
 _ADAPTIVE_MICROBATCH_GC_ENABLED = env_flag("HALO_ADAPTIVE_GC", True)
-# Conservative per-token, per-uncheckpointed-layer activation footprint multiplier in units of hidden_size * 2 bytes.
+# Fallback per-token, per-uncheckpointed-layer activation footprint multiplier in units of hidden_size * 2 bytes.
 _ACTIVATION_BYTES_PER_HIDDEN_ELEMENT = 32
+# Safety multiplier applied to the measured mean per-layer activation delta (uncapped so high-memory models stay safe).
+_MEASURED_ACTIVATION_SAFETY_MARGIN = 1.05
 _ADAPTIVE_DENSE_BUDGET_FRACTION = 0.88
 _ADAPTIVE_EP_BUDGET_FRACTION = 0.85
 
@@ -402,21 +414,38 @@ class AdaptiveMicrobatchGC:
     """Per-microbatch activation checkpointing policy for variable-length training (e.g. Offline GRPO).
 
     Runs Steps 1–2 fully checkpointed (``every_n_layers=1``) so calibration captures the true post-optimizer
-    steady-state peak memory (weights, optimizer states, DeepEP/FSDP buffers, transient wgrads) without
-    uncheckpointed activation spikes polluting ``_base_peak_bytes``, then from Step 3 onward picks the least-recompute
-    policy from :func:`candidate_policies` that fits within the remaining GPU headroom across all ranks.
+    steady-state footprint and measures Step 2's activation-phase peaks and mean per-layer recompute delta via
+    :class:`StepMemoryProbe`, then from Step 3 onward picks the least-recompute policy from :func:`candidate_policies`
+    that fits within the remaining GPU headroom across all ranks.
     """
 
-    def __init__(self, model: torch.nn.Module, *, ep_group_size: int) -> None:
+    def __init__(
+        self,
+        model: torch.nn.Module,
+        *,
+        ep_group_size: int,
+        reader: MemoryReader | None = None,
+    ) -> None:
+        self._model: torch.nn.Module | None = model
         self._layers = plan_layers(model)
         self._num_layers = len(self._layers)
         self._policies = candidate_policies(self._num_layers) if self._num_layers else [1]
         self._ep_group_size = ep_group_size
+        self._reader = reader
         self._calibrated = False
         self._track_peak = True
         self._base_peak_bytes = 0
+        self._head_phase_peak_bytes = 0
+        self._backward_peak_bytes = 0
+        self._head_delta_bytes = 0
+        self._max_recompute_bytes = 0
+        self._calibration_tokens = 0
         self._total_device_bytes = 0
         self._active_policy: int | None = None
+        self._probe: StepMemoryProbe | None = None
+        self._probe_tokens = 0
+        self._probe_alloc_before = 0
+        self._measured_per_tok_samples: list[float] = []
         cfg = getattr(base_transformers_model(model), "config", None)
         text_cfg = getattr(cfg, "text_config", cfg)
         hidden = int(getattr(text_cfg, "hidden_size", 4096) or 4096)
@@ -427,49 +456,142 @@ class AdaptiveMicrobatchGC:
         return (
             _ADAPTIVE_MICROBATCH_GC_ENABLED
             and self._num_layers > 0
-            and torch.cuda.is_available()
+            and (self._reader is not None or torch.cuda.is_available())
             and any(layer.gradient_checkpointing for layer in self._layers)
         )
+
+    def _can_probe(self) -> bool:
+        model = getattr(self, "_model", None)
+        return (
+            model is not None
+            and self._num_layers > 0
+            and all(hasattr(layer, "_gradient_checkpointing_func") for layer in self._layers)
+        )
+
+    def cleanup_probe(self) -> None:
+        """Restore checkpoint wrappers and early-stop state if a calibration microbatch exited early."""
+        probe = getattr(self, "_probe", None)
+        if probe is not None:
+            self._probe = None
+            probe.close()
 
     def observe_peak(self) -> None:
         """Record the CUDA peak allocated bytes before end-of-step metrics callbacks reset peak stats.
 
-        Captures both Step 1 (pre-optimizer peak) and Step 2 (post-optimizer steady-state peak) so larger
-        microbatches budget against the true steady-state footprint.
+        Captures both Step 1 (pre-optimizer peak) and Step 2 (post-optimizer steady-state peak), collects
+        per-layer recompute deltas and phase peaks from Step 2's :class:`StepMemoryProbe`, and restores the
+        probe immediately after each calibration microbatch.
         """
-        if not _ADAPTIVE_MICROBATCH_GC_ENABLED or not self._track_peak or not torch.cuda.is_available():
+        reader = getattr(self, "_reader", None)
+        if (
+            not _ADAPTIVE_MICROBATCH_GC_ENABLED
+            or not self._track_peak
+            or (reader is None and not torch.cuda.is_available())
+        ):
+            self.cleanup_probe()
             return
-        self._base_peak_bytes = max(self._base_peak_bytes, torch.cuda.max_memory_allocated())
+        peak = reader.peak() if reader is not None else torch.cuda.max_memory_allocated()
+        self._base_peak_bytes = max(self._base_peak_bytes, peak)
+        probe = getattr(self, "_probe", None)
+        if probe is not None:
+            reading = None
+            deltas: list[int] = []
+            try:
+                probe.mark_backward_end()
+                deltas = list(probe.recompute_deltas)
+            finally:
+                if self._probe is probe:
+                    self._probe = None
+                reading = probe.close()
+            if reading is not None:
+                tokens = max(self._probe_tokens, 1)
+                self._calibration_tokens = (
+                    min(self._calibration_tokens, tokens) if self._calibration_tokens else tokens
+                )
+                self._head_phase_peak_bytes = max(self._head_phase_peak_bytes, reading.head_phase_peak)
+                self._backward_peak_bytes = max(self._backward_peak_bytes, reading.backward_peak)
+                self._head_delta_bytes = max(
+                    self._head_delta_bytes, max(0, reading.head_phase_peak - self._probe_alloc_before)
+                )
+                self._max_recompute_bytes = max(self._max_recompute_bytes, reading.layer_recompute_bytes)
+                for delta in deltas:
+                    self._measured_per_tok_samples.append(max(0, delta - reading.layer_input_bytes) / tokens)
 
     def prepare_microbatch(self, num_tokens: int, *, global_step: int) -> int:
         """Select and apply a rank-agreed ``every_n_layers`` for this microbatch; returns the chosen policy."""
         # training_step runs once per microbatch. Only global_step advances with the optimizer.
         # Keep Steps 1–2 (global_step < 2) fully checkpointed so observe_peak() records the true post-optimizer
-        # checkpointed baseline peak rather than an uncheckpointed activation spike from Step 2.
+        # checkpointed baseline peak and Step 2's StepMemoryProbe measures real per-layer recompute deltas.
         self._track_peak = global_step < 2
-        if not _ADAPTIVE_MICROBATCH_GC_ENABLED or self._num_layers == 0 or global_step < 2:
+        if not _ADAPTIVE_MICROBATCH_GC_ENABLED or self._num_layers == 0:
+            self.cleanup_probe()
             return 1
+        reader = getattr(self, "_reader", None)
+        if global_step < 2:
+            if global_step == 1:
+                self.cleanup_probe()
+                self._probe_tokens = max(int(num_tokens), 1)
+                self._probe_alloc_before = reader.allocated() if reader is not None else torch.cuda.memory_allocated()
+                if self._can_probe():
+                    self._probe = StepMemoryProbe(self._model, reader or CUDA_MEMORY)
+            return 1
+        self.cleanup_probe()
         if not self._calibrated:
-            device = torch.cuda.current_device()
-            self._total_device_bytes = torch.cuda.get_device_properties(device).total_memory
-            fallback_peak = torch.cuda.max_memory_allocated(device) if self._base_peak_bytes == 0 else 0
+            if reader is None:
+                device = torch.cuda.current_device()
+                self._total_device_bytes = torch.cuda.get_device_properties(device).total_memory
+                fallback_peak = torch.cuda.max_memory_allocated(device) if self._base_peak_bytes == 0 else 0
+                current_alloc = torch.cuda.memory_allocated(device)
+            else:
+                if self._total_device_bytes == 0:
+                    device = torch.cuda.current_device()
+                    self._total_device_bytes = torch.cuda.get_device_properties(device).total_memory
+                fallback_peak = reader.peak() if self._base_peak_bytes == 0 else 0
+                current_alloc = reader.allocated()
             self._base_peak_bytes = max(
                 self._base_peak_bytes,
                 fallback_peak,
-                torch.cuda.memory_allocated(device),
+                current_alloc,
             )
+            self._model = None
+            measured_samples = getattr(self, "_measured_per_tok_samples", [])
+            if measured_samples:
+                mean_per_tok = sum(measured_samples) / len(measured_samples)
+                if mean_per_tok > 0:
+                    self._bytes_per_tok_per_layer = max(1, int(mean_per_tok * _MEASURED_ACTIVATION_SAFETY_MARGIN))
             self._calibrated = True
             if is_global_main_process():
                 gib = 1024**3
+                extra = ""
+                head_peak = getattr(self, "_head_phase_peak_bytes", 0)
+                if head_peak > 0:
+                    extra = (
+                        f", head_phase_peak={head_peak / gib:.2f} GiB"
+                        f", backward_peak={self._backward_peak_bytes / gib:.2f} GiB"
+                        f", head_delta={self._head_delta_bytes / gib:.2f} GiB"
+                        f", cal_tokens={self._calibration_tokens}"
+                        f", measured_layers={len(measured_samples)}"
+                    )
                 logger.info(
                     f"AdaptiveMicrobatchGC calibrated: layers={self._num_layers}, "
                     f"base_peak={self._base_peak_bytes / gib:.2f} GiB, "
                     f"total={self._total_device_bytes / gib:.2f} GiB, "
-                    f"bytes_per_tok_per_layer={self._bytes_per_tok_per_layer}"
+                    f"bytes_per_tok_per_layer={self._bytes_per_tok_per_layer}{extra}"
                 )
         fraction = _ADAPTIVE_EP_BUDGET_FRACTION if self._ep_group_size > 1 else _ADAPTIVE_DENSE_BUDGET_FRACTION
         budget_bytes = int(self._total_device_bytes * fraction)
-        headroom = max(0, budget_bytes - max(self._base_peak_bytes, torch.cuda.memory_allocated()))
+        current_alloc = reader.allocated() if reader is not None else torch.cuda.memory_allocated()
+        head_peak = getattr(self, "_head_phase_peak_bytes", 0)
+        cal_tokens = getattr(self, "_calibration_tokens", 0)
+        if head_peak > 0 and cal_tokens > 0:
+            scale = max(1.0, num_tokens / cal_tokens)
+            head_base = max(head_peak, current_alloc + int(self._head_delta_bytes * scale))
+            bwd_est = max(self._backward_peak_bytes, current_alloc) + int(
+                max(self._head_delta_bytes, self._max_recompute_bytes) * (scale - 1.0)
+            )
+            headroom = 0 if bwd_est > budget_bytes else max(0, budget_bytes - head_base)
+        else:
+            headroom = max(0, budget_bytes - max(self._base_peak_bytes, current_alloc))
         local_idx = len(self._policies) - 1
         for idx, k in enumerate(self._policies):
             uncheckpointed = self._num_layers - checkpointed_layer_count(self._num_layers, k)

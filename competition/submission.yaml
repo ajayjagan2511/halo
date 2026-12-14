@@ -34,7 +34,7 @@ partner_tracks: ["modal"]
 title: "Qwen4 offline GRPO on two B200s"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: "Reduce n-gram lookup, expert routing and vocabulary projection work in Qwen4 text training. Gather frozen rows in DataLoader workers, skip eligible MoE padding and score attended completions while preserving the original loss layout."
+description: "Qwen4 offline GRPO uses measured activation costs to keep more layers in memory and reduce recomputation. Workers prefetch frozen n-grams, experts skip eligible padding, and the output head scores completion targets with the original loss layout."
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -127,7 +127,7 @@ run:
   config: "competition/qwen4.yaml"
   gpus: 2
   hardware: "B200"
-  minutes: 5
+  minutes: 9
 
 # ------------------------------------------------------------------------------------------------------------
 # 3. What you measured                                                                          (every track)
@@ -139,16 +139,16 @@ run:
 result:
   metric: "samples per second per GPU"
   unit: "samples/s/GPU"
-  baseline: 5.883406531235498
-  value: 8.689546996423166
+  baseline: 4.4142965779421335
+  value: 7.278033289815374
   repeats: 3
   seed: 42
-  conditions: "Two B200s, four examples per GPU, EP2, DAPO, accumulation 1, 20 updates, steps 6–20 timed. Seed and data seed 42. Median of three launch rates per revision."
+  conditions: "Two B200s, EP2, four examples per GPU, prompt cap 512 and completion cap 6144. DAPO, accumulation 1, 20 updates, steps 6–20 timed. Seed and data seed 42. Median of three launch rates per revision."
   # Every point you measured, slowdowns included, and every point your category requires. A submission that
   # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
   # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
   # and 128k.
-  points: [{"label": "EP2, batch 4 per GPU, prompt cap 512, completion cap 6144", "baseline": 5.883406531235498, "value": 8.689546996423166}]
+  points: [{"label": "EP2, batch 4 per GPU, prompt cap 512, completion cap 6144", "baseline": 4.4142965779421335, "value": 7.278033289815374}]
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -189,7 +189,7 @@ finetune:
 # Every platform you list must also be in the "Platforms used" section of your writeup: what ran where, how
 # much, and why. A platform you don't disclose there can't count toward its partner's track.
 partner:
-  used: "Modal ran three launches per revision on one worker with two B200s to keep hardware constant. The six 20-step commands took 846.6 seconds in total including the cold download. A Modal volume retained the recordings. Outside the comparison, two single-B200 jobs ran three test commands in 503.9 seconds and eight in 833.0 seconds. A third tested a separate model-copy patch. Its sparse suite took 189.1 seconds and the job stopped before the residual suite finished. This patch is excluded from the submission."
+  used: "Modal ran three launches per revision on one worker with two B200s. The six 20-step commands took 1,183.5 seconds including the cold download. A Modal volume retained the recordings. Earlier validation used separate single-B200 jobs. Three test commands took 503.9 seconds and eight took 833.0 seconds. A third job tested an excluded model-copy patch. Its sparse suite took 189.1 seconds and the job stopped before the residual suite finished."
   url: ""           # where to look at what you built, for example a demo
   video: ""
 
@@ -229,8 +229,8 @@ agents:
   - {name: "OpenAI Codex", model: "GPT-6"}
   - {name: "Antigravity", model: "Gemini Neon"}
   - {name: "OpenAI Codex review assistant", model: "gpt-6.2-sol"}
-notes: "Custom Halo 1.3.1 text-only offline GRPO point. No reference row exists for Qwen4 at this base. The median launch rate rose by 47.69% with gains truncated to two decimals. The command embeds the recipe for both revisions. The qualification directory includes all six recordings, per-step logs and the numerical comparison."
-limitations: "Only text offline GRPO was measured. Median peak allocated memory changed by +0.11 GiB and reserved by +7.74 GiB. Median first-step gradient norm changed by +2.43%. Long-run convergence and bitwise GPU equivalence are unverified. Median time to the first step increased by 0.092 s. The optional fixed-NB FLA test failed its FP32 backward comparison. Forward and independent-gradient replays matched in the one-row diagnostic. Three general LoRA or FSDP2 checks failed when copying a model that retained a CUDA event. See qualification for all test results."
+notes: "Custom Halo 1.3.1 text-only offline GRPO point. No Qwen4 reference row exists at this base. Throughput rose by 64.87% (positive gains truncated to two decimals). The first four commands took 963.3 seconds. A cold command took 502.93 seconds. The recipe is embedded for both revisions. Qualification includes all six recordings, per-step logs and the numerical comparison."
+limitations: "Text only. Peak memory rose 8.08 GiB allocated and 9.95 GiB reserved per GPU. The first step took 0.401 s longer. First-step gradient norm rose 2.46%. These are medians. Long-run convergence and bitwise equivalence remain unverified. Earlier kernel checks found a fixed-NB FLA backward mismatch and three model-copy failures involving retained CUDA events. The measured command does not request fixed NB or copy models. See qualification for details."
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.

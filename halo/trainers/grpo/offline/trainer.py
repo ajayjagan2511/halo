@@ -424,10 +424,14 @@ class OfflineGRPOTrainer(
                 "denominator. Trainer.get_batch_samples computes it through the _get_num_items_in_batch override; "
                 "a transformers release that renames or bypasses that hook needs the override moved with it."
             )
-        loss = super().training_step(model, inputs, num_items_in_batch)
-        if self._adaptive_gc is not None:
-            self._adaptive_gc.observe_peak()
-        return loss
+        try:
+            loss = super().training_step(model, inputs, num_items_in_batch)
+            if self._adaptive_gc is not None:
+                self._adaptive_gc.observe_peak()
+            return loss
+        finally:
+            if self._adaptive_gc is not None:
+                self._adaptive_gc.cleanup_probe()
 
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
         if return_outputs:
