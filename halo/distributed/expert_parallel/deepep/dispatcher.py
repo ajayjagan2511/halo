@@ -71,10 +71,18 @@ class DeepEPDispatchFunction(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, x: torch.Tensor, topk_idx: torch.Tensor, topk_weights: torch.Tensor, dispatcher):
-        x = x.contiguous()
-        topk_idx = topk_idx.contiguous().to(deep_ep().topk_idx_t)
+        if not x.is_contiguous():
+            x = x.contiguous()
+        idx_dtype = deep_ep().topk_idx_t
+        if topk_idx.dtype != idx_dtype:
+            topk_idx = topk_idx.to(idx_dtype)
+        if not topk_idx.is_contiguous():
+            topk_idx = topk_idx.contiguous()
         # DeepEP asserts contiguous float32 top-k weights.
-        topk_weights = topk_weights.to(dtype=torch.float32).contiguous()
+        if topk_weights.dtype != torch.float32:
+            topk_weights = topk_weights.to(dtype=torch.float32)
+        if not topk_weights.is_contiguous():
+            topk_weights = topk_weights.contiguous()
         recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts = dispatcher.backend.dispatch_forward(
             x, topk_idx, topk_weights
         )
@@ -94,8 +102,12 @@ class DeepEPCombineFunction(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, x: torch.Tensor, topk_weights: torch.Tensor, handle: object, dispatcher):
-        x = x.contiguous()
-        topk_weights = topk_weights.to(dtype=torch.float32).contiguous()
+        if not x.is_contiguous():
+            x = x.contiguous()
+        if topk_weights.dtype != torch.float32:
+            topk_weights = topk_weights.to(dtype=torch.float32)
+        if not topk_weights.is_contiguous():
+            topk_weights = topk_weights.contiguous()
         combined_x = dispatcher.backend.combine_forward(x, topk_weights, handle)
         ctx.dispatcher = dispatcher
         ctx.handle = handle

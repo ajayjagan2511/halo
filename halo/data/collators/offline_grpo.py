@@ -5,6 +5,7 @@ from typing import Any
 
 import torch
 import torch.nn.functional as F
+from torch.nn.utils.rnn import pad_sequence
 from transformers import ProcessorMixin
 from trl.trainer.utils import pad
 
@@ -13,6 +14,7 @@ from halo.data.vlm_detection import VLM_RAW_IMAGE_COLUMNS
 from halo.data.vlm_render import SEQUENCE_ALIGNED_VISION_KEYS, run_vlm_processor
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.log import info_logger
+from halo.models.families.qwen4_exp.ngram_prefetch import NGRAM_PREFETCH_KEY
 from halo.runtime.ranks import is_global_main_process
 
 logger = info_logger(__name__)
@@ -56,11 +58,12 @@ class OfflineGRPODataCollatorWithPadding:
     """Pads to the batch's max length, prompts left-padded."""
 
     pad_token_id: int = 0
+    ngram_gatherer: Any = None
 
     def __call__(self, features: list[dict[str, Any]]) -> dict[str, Any]:
         prompt_input_ids = []
         completion_input_ids = []
-        substituted_completion: list[bool] = []
+        completion_lengths: list[int] = []
         ref_logps: list[torch.Tensor] = []
         has_ref_logps = _has_reference_rows(features)
 
@@ -69,7 +72,7 @@ class OfflineGRPODataCollatorWithPadding:
             prompt_input_ids.append(torch.tensor(example["prompt_input_ids"], dtype=torch.long))
 
             comp_ids = example["completion_input_ids"]
-            substituted_completion.append(not comp_ids)
+            completion_lengths.append(len(comp_ids))
             if has_ref_logps:
                 values = example[REF_PER_TOKEN_LOGPS_COLUMN]
                 ref_logps.append(torch.tensor(values or [0.0], dtype=torch.float32))
@@ -79,23 +82,29 @@ class OfflineGRPODataCollatorWithPadding:
                 comp_ids = [self.pad_token_id]
             completion_input_ids.append(torch.tensor(comp_ids, dtype=torch.long))
 
-        prompt_attention_mask = [torch.ones_like(input_ids) for input_ids in prompt_input_ids]
-        # A substituted row is masked out: the pad token stands in for a completion the policy never
-        # produced, so training it would reinforce that token at this row's advantage.
-        completion_attention_mask = [
-            torch.zeros_like(input_ids) if substituted else torch.ones_like(input_ids)
-            for input_ids, substituted in zip(completion_input_ids, substituted_completion, strict=True)
-        ]
+        prompts = pad_sequence(
+            prompt_input_ids, batch_first=True, padding_value=self.pad_token_id, padding_side="left"
+        )
+        completions = pad_sequence(completion_input_ids, batch_first=True, padding_value=self.pad_token_id)
+        prompt_lengths = torch.tensor([ids.shape[0] for ids in prompt_input_ids])
+        prompt_width = prompts.shape[1]
+        prompt_attention_mask = torch.arange(prompt_width) >= (prompt_width - prompt_lengths[:, None])
+        # Raw lengths keep a substituted completion's pad token masked out.
+        completion_attention_mask = torch.arange(completions.shape[1]) < torch.tensor(completion_lengths)[:, None]
 
         output = {
-            "prompt_input_ids": pad(prompt_input_ids, padding_value=self.pad_token_id, padding_side="left"),
-            "prompt_attention_mask": pad(prompt_attention_mask, padding_value=0, padding_side="left"),
-            "completion_input_ids": pad(completion_input_ids, padding_value=self.pad_token_id),
-            "completion_attention_mask": pad(completion_attention_mask, padding_value=0),
+            "prompt_input_ids": prompts,
+            "prompt_attention_mask": prompt_attention_mask.to(dtype=torch.long),
+            "completion_input_ids": completions,
+            "completion_attention_mask": completion_attention_mask.to(dtype=torch.long),
             **_group_tensors(features),
         }
         if has_ref_logps:
-            output[REF_PER_TOKEN_LOGPS_COLUMN] = pad(ref_logps, padding_value=0)
+            output[REF_PER_TOKEN_LOGPS_COLUMN] = pad_sequence(ref_logps, batch_first=True)
+        if self.ngram_gatherer is not None:
+            joined_ids = torch.cat([prompts, completions], dim=1)
+            joined_mask = torch.cat([prompt_attention_mask, completion_attention_mask], dim=1)
+            output[NGRAM_PREFETCH_KEY] = self.ngram_gatherer.gather_for_input_ids(joined_ids, joined_mask)
 
         return output
 

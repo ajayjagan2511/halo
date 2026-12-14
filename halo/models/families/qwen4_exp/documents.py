@@ -41,22 +41,35 @@ def document_ngram_ids(embedding: nn.Module, token_ids: torch.Tensor, seq_idx: t
     """The ``[batch, length, ngram_heads]`` hashed table rows of ``token_ids``, the history reset at every eos and at
     every ``seq_idx`` document start, which may mark only the last tokens."""
     token_ids = token_ids.long()
-    shifted = [
-        embedding._shift_right_ignore_eos(token_ids, shift, seq_idx=seq_idx) for shift in range(embedding.ngram_size)
-    ]
+    batch, length = token_ids.shape
+    positions = torch.arange(length, device=token_ids.device)
+    eos = token_ids.new_full((), embedding.eos_token_id)
+    eos_positions = torch.where(token_ids == eos, positions, -1)
+    last_eos = eos_positions.cummax(dim=1).values
+    # EOS belongs to the preceding segment, so only earlier EOS tokens reset the current history.
+    segment_start = F.pad(last_eos, (1, 0), value=-1)[:, :length] + 1
+    if seq_idx is not None:
+        # The packed markers omit the prepended n-gram context.
+        is_start = F.pad(seq_idx[:, 1:] != seq_idx[:, :-1], (length - seq_idx.shape[1] + 1, 0))
+        packed_start = torch.where(is_start, positions, 0).cummax(dim=1).values
+        segment_start = torch.maximum(segment_start, packed_start)
+    position_in_segment = positions - segment_start
+
     multipliers = embedding.layer_multipliers
+    mixed = token_ids * multipliers[0]
     blocks = []
-    for ngram in range(2, embedding.ngram_size + 1):
-        heads = slice((ngram - 2) * embedding.heads_per_ngram, (ngram - 1) * embedding.heads_per_ngram)
-        mixed = shifted[0] * multipliers[0]
-        for position in range(1, ngram):
-            mixed = torch.bitwise_xor(mixed, shifted[position] * multipliers[position])
+    for shift in range(1, embedding.ngram_size):
+        source = (positions - shift).clamp_min(0).expand(batch, -1)
+        shifted = torch.where(position_in_segment >= shift, token_ids.gather(dim=1, index=source), eos)
+        # Each order extends the previous hash before the per-head remainder and offset.
+        mixed = torch.bitwise_xor(mixed, shifted * multipliers[shift])
+        heads = slice((shift - 1) * embedding.heads_per_ngram, shift * embedding.heads_per_ngram)
         ngram_ids = torch.remainder(mixed.unsqueeze(-1), embedding.ngram_heads_vocab_sizes[heads].view(1, 1, -1))
         blocks.append(ngram_ids + embedding.ngram_heads_offsets[heads].view(1, 1, -1))
     return torch.cat(blocks, dim=-1)
 
 
-def document_short_conv(conv: nn.Module, hidden_states: torch.Tensor, starts: torch.Tensor) -> torch.Tensor:
+def document_short_conv(conv: nn.Module, hidden_states: torch.Tensor, starts: torch.Tensor | None) -> torch.Tensor:
     """``silu`` of the PLE conv, every tap reaching before its document start reading zero. One multiply-add per tap,
     accumulated in fp32, over a view of the left-padded states keeps the backward to one padded copy and off cuDNN."""
     if (
@@ -75,13 +88,14 @@ def document_short_conv(conv: nn.Module, hidden_states: torch.Tensor, starts: to
     kernel, dilation = conv.kernel_size[0], conv.dilation[0]
     reach = (kernel - 1) * dilation
     padded = F.pad(hidden_states, (0, 0, reach, 0))
-    offsets = torch.arange(length, device=hidden_states.device) - starts
+    # Left padding supplies the boundary zeros for rows containing one document.
+    offsets = None if starts is None else torch.arange(length, device=hidden_states.device) - starts
     weight = conv.weight[:, 0, :]
     out = None
     for tap in range(kernel):
         lag = reach - tap * dilation
         term = padded[:, reach - lag : reach - lag + length] * weight[:, tap]
-        if lag:
+        if lag and offsets is not None:
             term = term * (offsets >= lag).unsqueeze(-1).to(term.dtype)
         out = term.float() if out is None else out + term.float()
     return F.silu(out.to(hidden_states.dtype))
@@ -109,7 +123,7 @@ def document_ple_forward(
     """``Qwen4ExpTextPLELayer.forward`` for an uncached row, its conv kept inside each document: on CUDA transformers'
     own conv raises on a packed row, as causal-conv1d takes no dilation."""
     batch, length = input_ids.shape
-    starts = document_starts(seq_idx, batch, length, input_ids.device)
+    starts = None if seq_idx is None else document_starts(seq_idx, batch, length, input_ids.device)
     embeddings = ple.ple_embedding(input_ids, None, seq_idx=seq_idx)
     streams = (ple.hc_count, ple.hidden_size)
     key_normed = ple.norm_key(ple.key_proj(embeddings)).unflatten(-1, streams)

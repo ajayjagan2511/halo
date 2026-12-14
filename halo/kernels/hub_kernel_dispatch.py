@@ -210,6 +210,8 @@ def ensure_device_aware_kernel_dispatch() -> None:
 
             @functools.wraps(torch_function)
             def device_aware(*args, **kwargs):
+                if args and type(args[0]) is torch.Tensor and args[0].is_cuda:
+                    return dispatched(*args, **kwargs)
                 tensor = next((a for a in args if isinstance(a, torch.Tensor)), None)
                 if tensor is not None and tensor.device.type != "cuda":
                     return fixup(torch_function, *args, **kwargs)

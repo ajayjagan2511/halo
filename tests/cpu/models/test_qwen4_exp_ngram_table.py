@@ -34,7 +34,7 @@ from halo.model_loading.parallel.model_source import ModelSource
 from halo.models.external_tables import EXTERNAL_TABLES_STAMP
 from halo.models.families.qwen4_exp.ngram_table import HostNGramTable
 from halo.models.families.qwen4_exp.releases import QWEN4_EXP_CLASSES
-from halo.models.gradient_checkpointing import install_recompute_scopes
+from halo.models.gradient_checkpointing import RecomputeScope, install_recompute_scopes
 from tests.common.gloo import run_gloo_ranks
 from tests.common.models import TINY_QWEN4_EXP_CONFIG
 from tests.common.parallelism import make_parallelism_config
@@ -295,6 +295,66 @@ def test_a_random_init_policy_load_is_refused_before_the_build(checkpoint, monke
     assert builds == [None]
 
 
+def test_lookup_preserves_order_across_uneven_parts_and_repeated_ids(tmp_path):
+    part_sizes = (2, 0, 3, 1)
+    weight = torch.arange(12, dtype=torch.bfloat16).view(6, 2)
+    shards = weight.split(part_sizes)
+    keys = [f"t.shard_{i}.weight" for i in range(len(shards))]
+    save_file(dict(zip(keys, shards, strict=True)), tmp_path / "table.safetensors")
+    table = HostNGramTable(rows=6, dim=2, part_count=4, compute_dtype=torch.float32)
+    table.attach(str(tmp_path), dict.fromkeys(keys, "table.safetensors"), keys)
+    ids = torch.tensor([[5, 0, 2, 2], [4, 1, 5, 3]]).T
+    torch.testing.assert_close(table(ids), weight[ids].float(), rtol=0, atol=0)
+
+
+def test_multi_shard_lookup_under_inference_mode_and_no_grad_across_eight_shards():
+    """Hitting >=4 nonempty shards under inference_mode, no_grad, and repeated IDs must match stock indexing."""
+    table = HostNGramTable(rows=32, dim=4, part_count=8, compute_dtype=torch.float32)
+    weight = torch.arange(128, dtype=torch.bfloat16).view(32, 4)
+    table.parts = list(weight.chunk(8))
+    table.part_ends = torch.arange(4, 33, 4)
+    unique_ids = torch.arange(32).reshape(4, 8).T
+    repeated_ids = torch.cat([unique_ids, unique_ids[:, :2]], dim=1)
+
+    with torch.inference_mode():
+        torch.testing.assert_close(table(unique_ids), weight[unique_ids].float(), rtol=0, atol=0)
+        torch.testing.assert_close(table(repeated_ids), weight[repeated_ids].float(), rtol=0, atol=0)
+    with torch.no_grad():
+        torch.testing.assert_close(table(unique_ids), weight[unique_ids].float(), rtol=0, atol=0)
+        torch.testing.assert_close(table(repeated_ids), weight[repeated_ids].float(), rtol=0, atol=0)
+    with torch.inference_mode():
+        torch.testing.assert_close(table(repeated_ids), weight[repeated_ids].float(), rtol=0, atol=0)
+
+
+def test_reusable_staging_buffers_are_ordinary_tensors_across_inference_and_no_grad(monkeypatch):
+    """Staging buffers allocated during inference_mode must remain ordinary tensors for later no_grad/training writes."""
+    table = HostNGramTable(rows=32, dim=4, part_count=8, compute_dtype=torch.float32)
+    real_empty = torch.empty
+    monkeypatch.setattr(
+        torch,
+        "empty",
+        lambda *args, **kwargs: real_empty(*args, **{k: v for k, v in kwargs.items() if k != "pin_memory"}),
+    )
+    with torch.inference_mode():
+        buf2d = table._staging_2d("_pinned_gathered", 8, 4, torch.bfloat16)
+        buf1d = table._staging_1d("_pinned_occurrences", 16, torch.int64)
+        assert not buf2d.is_inference()
+        assert not buf1d.is_inference()
+        buf2d.fill_(1)
+        buf1d.fill_(2)
+    with torch.no_grad():
+        buf2d_again = table._staging_2d("_pinned_gathered", 8, 4, torch.bfloat16)
+        buf1d_again = table._staging_1d("_pinned_occurrences", 16, torch.int64)
+        assert buf2d_again.data_ptr() == buf2d.data_ptr()
+        assert buf1d_again.data_ptr() == buf1d.data_ptr()
+        buf2d_again.copy_(torch.zeros_like(buf2d_again))
+        buf1d_again.copy_(torch.ones_like(buf1d_again))
+    with torch.inference_mode():
+        buf2d_inf = table._staging_2d("_pinned_gathered", 8, 4, torch.bfloat16)
+        buf2d_inf.fill_(3)
+        assert torch.all(buf2d_inf == 3)
+
+
 def test_a_lookup_without_a_table_or_past_its_rows_is_refused(checkpoint):
     unattached = HostNGramTable(rows=16, dim=4, part_count=2, compute_dtype=torch.float32)
     with pytest.raises(RuntimeError, match="no table attached"):
@@ -338,17 +398,27 @@ def test_a_table_unlike_the_config_is_refused(checkpoint):
         finalize_loaded_model(model)
 
 
-def test_a_checkpointed_recompute_reads_the_first_pass_rows(checkpoint, monkeypatch):
+@pytest.mark.parametrize("use_reentrant", [True, False])
+def test_a_checkpointed_recompute_reads_the_first_pass_rows(checkpoint, monkeypatch, use_reentrant):
     model = load_host_table_model(checkpoint).train()
-    model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": True})
+    model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": use_reentrant})
     assert install_recompute_scopes(model) > 0
     gathers = []
+    hashes = []
+    original_hash = qwen4_exp_forwards.document_ngram_ids
+
+    def hash_ids(embedding, tokens, seq_idx):
+        hashes.append(tokens.shape)
+        return original_hash(embedding, tokens, seq_idx)
+
+    monkeypatch.setattr(qwen4_exp_forwards, "document_ngram_ids", hash_ids)
     original = HostNGramTable._gather
     monkeypatch.setattr(HostNGramTable, "_gather", lambda self, ids: gathers.append(ids.shape) or original(self, ids))
 
     model(input_ids=_ids(), labels=_ids(), use_cache=False).loss.backward()
 
     assert len(gathers) == 1, f"the table was gathered {len(gathers)} times for one microbatch"
+    assert len(hashes) == 1, f"table ids were hashed {len(hashes)} times for one microbatch"
 
 
 def test_a_deep_copy_shares_the_table(checkpoint):
@@ -426,6 +496,33 @@ def test_the_lazy_ep_load_attaches_the_table_from_the_directory_it_read(checkpoi
     )
     assert ngram_table(lazy).is_attached
     assert ngram_table(lazy).files.directory == checkpoint
+
+
+@pytest.mark.parametrize("shape", [(1, 3), (2, 4)])
+def test_ngram_replay_rehashes_a_changed_shape(monkeypatch, shape):
+    module = SimpleNamespace(context_len=1, eos_token_id=0, ngram_embedding=lambda ids: ids.unsqueeze(-1))
+    monkeypatch.setattr(qwen4_exp_forwards, "document_ngram_ids", lambda _, history, seq: history.unsqueeze(-1))
+    scope = RecomputeScope()
+    with scope:
+        qwen4_exp_forwards._host_table_forward(module, torch.ones(1, 4), None, None)
+    tokens = torch.arange(shape[0] * shape[1]).reshape(shape)
+    with scope:
+        result = qwen4_exp_forwards._host_table_forward(module, tokens, None, None)
+    assert torch.equal(result.squeeze(-1), tokens)
+
+
+@pytest.mark.parametrize("side", ["full", "left", "right"])
+def test_document_layout_reads_only_row_shape_with_host_mask(side):
+    config = SimpleNamespace(layer_types=["indexed_attention"])
+    rows = torch.empty(2, 4, 3, device="meta")
+    mask = torch.ones(4, 2, dtype=torch.long).T
+    if side != "full":
+        mask[0, 0 if side == "left" else -1] = 0
+    padding, _ = qwen4_exp_forwards._document_layout(config, rows, mask, None, None)
+    if side == "full":
+        assert padding is None
+    else:
+        assert padding.is_contiguous() and torch.equal(padding, mask)
 
 
 if __name__ == "__main__":

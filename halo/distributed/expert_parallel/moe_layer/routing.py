@@ -77,9 +77,19 @@ class EPRoutingMixin:
         if not self.fp32_router:
             return False
         router = self._live_router_module()
+        if router is None:
+            return False
+        cached_router = getattr(self, "_cached_non_fsdp_router", None)
+        if router is cached_router:
+            weight = getattr(self, "_cached_non_fsdp_router_weight", None)
+            return weight is not None and weight.dtype == torch.float32
         if isinstance(router, FSDPModule):
             router.unshard()
-        weight = next(router.parameters(), None) if router is not None else None
+            weight = next(router.parameters(), None)
+            return weight is not None and weight.dtype == torch.float32
+        weight = next(router.parameters(), None)
+        self._cached_non_fsdp_router = router
+        self._cached_non_fsdp_router_weight = weight
         return weight is not None and weight.dtype == torch.float32
 
     def _router_input(self, hidden: torch.Tensor) -> torch.Tensor:

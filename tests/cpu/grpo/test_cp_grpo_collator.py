@@ -65,6 +65,17 @@ def test_cp_rows_keep_completion_targets_and_reference_in_full_row_positions():
     torch.testing.assert_close(shifted_refs[shifted_targets != -100], torch.tensor([-1.0, -2.0, -3.0, -4.0]))
 
 
+def test_local_masks_follow_lengths_even_when_a_real_token_equals_pad():
+    collator = OfflineGRPODataCollatorWithPadding(pad_token_id=7)
+    batch = collator([_row([7, 11], [], reference=[]), _row([7], [7, 21], reference=[-1.0, -2.0])])
+    assert batch["prompt_input_ids"].tolist() == [[7, 11], [7, 7]]
+    assert batch["prompt_attention_mask"].tolist() == [[1, 1], [0, 1]]
+    assert batch["completion_input_ids"].tolist() == [[7, 7], [7, 21]]
+    assert batch["completion_attention_mask"].tolist() == [[0, 0], [1, 1]]
+    assert batch["completion_attention_mask"].dtype == torch.long
+    assert batch[REF_PER_TOKEN_LOGPS_COLUMN].tolist() == [[0.0, 0.0], [-1.0, -2.0]]
+
+
 @pytest.mark.parametrize("cp", [False, True], ids=["local", "cp"])
 def test_empty_completion_is_inert_and_mixed_reference_rows_fail(cp):
     collator = (

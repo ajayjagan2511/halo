@@ -31,8 +31,8 @@ class LigerFamilySpec:
     # multiply in fp32. `offset` is the constant added to the weight (Gemma-style `(1 + w)`).
     rms_norm_casting_mode: str = "llama"
     rms_norm_offset: float = 0.0
-    # "liger" swaps in LigerRMSNorm; "native" torch's fused `F.rms_norm` under the same mode (offset 0 only), which
-    # also serves weightless norms and is several times cheaper to launch and run.
+    # "liger" swaps in LigerRMSNorm; "native" torch's fused `F.rms_norm` under the same mode (including non-zero
+    # offset), which also serves weightless norms and is several times cheaper to launch and run.
     rms_norm_kernel: _RmsNormKernel = "liger"
     # Gated norm classes: `norm(x) * weight * act(gate)` over the last dim, served by `fla`'s fused kernel
     # under the same `rms_norm` flag. A grouped gated norm is a different function and must not be listed.
@@ -90,11 +90,6 @@ class LigerFamilySpec:
             raise ValueError(
                 f"LigerFamilySpec for {self.model_types} sets rms_norm_kernel={self.rms_norm_kernel!r}; "
                 f"expected one of {_RMS_NORM_KERNELS}"
-            )
-        if self.rms_norm_kernel == "native" and self.rms_norm_offset:
-            raise ValueError(
-                f"LigerFamilySpec for {self.model_types} pairs the native RMSNorm with offset "
-                f"{self.rms_norm_offset}; the native kernel implements offset 0 only"
             )
         if self.upstream_off and not self.delegates_to_upstream:
             raise ValueError(f"LigerFamilySpec for {self.model_types} withholds upstream flags but does not delegate")
@@ -209,10 +204,14 @@ LIGER_FAMILY_SPECS: tuple[LigerFamilySpec, ...] = (
     LigerFamilySpec(
         model_types=("qwen3_5_moe", "qwen3_5_moe_text"),
         modeling_module="transformers.models.qwen3_5_moe.modeling_qwen3_5_moe",
+        rms_norm=("Qwen3_5MoeRMSNorm",),
+        rms_norm_casting_mode="gemma",
+        rms_norm_offset=1.0,
+        rms_norm_kernel="native",
         gated_rms_norm=("Qwen3_5MoeRMSNormGated",),
         glu_mlp=("Qwen3_5MoeMLP",),
         delegates_to_upstream=True,
-        upstream_off=("swiglu",),
+        upstream_off=("swiglu", "rms_norm"),
     ),
     # `Qwen3NextMLP` serves the dense layers and every sparse block's shared expert. `swiglu` is withheld as above;
     # with no EP layer the routed experts run the model's own implementation.
@@ -224,13 +223,20 @@ LIGER_FAMILY_SPECS: tuple[LigerFamilySpec, ...] = (
         delegates_to_upstream=True,
         upstream_off=("swiglu",),
     ),
-    # Qwen3.8-Flash-Next, the text tower: the head only, which adds the router aux loss after the projection.
-    # Its one norm class also runs the hyper-connection norms grouped per residual stream, which LigerRMSNorm
-    # cannot express, and its rotary is interleaved mrope. The multimodal wrapper resolves through
-    # `text_config` and keeps its own head.
+    # Qwen3.8-Flash-Next, the text tower: `Qwen4ExpTextRMSNorm` runs both ungrouped norms (q/k/final) and grouped
+    # per-stream norms (PLE/hyper-connections), handled by `native_rms_norm_forward`; `Qwen4ExpTextMLP` takes fused
+    # GLU for the shared experts, and the head adds the router aux loss after the projection. `Qwen4ExpTextRMSNormGated`
+    # stays eager because fla's `FusedRMSNormGated` keeps the weight multiply in fp32 where eager rounds to bf16 first,
+    # introducing a systematic ~1.1% step-1 grad-norm bias across 30 GDN layers. Its rotary is interleaved mrope. The
+    # multimodal wrapper resolves through `text_config` and keeps its own head.
     LigerFamilySpec(
         model_types=("qwen4_exp_text",),
         modeling_module="transformers.models.qwen4_exp.modeling_qwen4_exp",
+        rms_norm=("Qwen4ExpTextRMSNorm",),
+        rms_norm_casting_mode="gemma",
+        rms_norm_offset=1.0,
+        rms_norm_kernel="native",
+        glu_mlp=("Qwen4ExpTextMLP",),
         causal_lm=("Qwen4ExpForCausalLM",),
         router_aux_loss_in_head=True,
     ),
@@ -238,6 +244,11 @@ LIGER_FAMILY_SPECS: tuple[LigerFamilySpec, ...] = (
     LigerFamilySpec(
         model_types=("qwen4_moe_text",),
         modeling_module="transformers.models.qwen4_moe.modeling_qwen4_moe",
+        rms_norm=("Qwen4MoeTextRMSNorm",),
+        rms_norm_casting_mode="gemma",
+        rms_norm_offset=1.0,
+        rms_norm_kernel="native",
+        glu_mlp=("Qwen4MoeTextMLP",),
         causal_lm=("Qwen4MoeForCausalLM",),
         router_aux_loss_in_head=True,
     ),

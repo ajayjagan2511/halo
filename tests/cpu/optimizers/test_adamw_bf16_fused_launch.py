@@ -122,6 +122,46 @@ class _CudaParameter(nn.Parameter):
         return True
 
 
+def test_launch_tables_survive_delayed_host_to_device_copies(monkeypatch):
+    """Delayed copies still see their own index seeds and step scalars after later launches."""
+    device = torch.device("cuda:0")
+
+    class CudaShard:
+        def __init__(self, local):
+            self.device = device
+            self.local = local
+
+        def __getattr__(self, name):
+            return getattr(self.local, name)
+
+    empty, tensor, to = torch.empty, torch.tensor, torch.Tensor.to
+    staged = []
+
+    def delayed_to(source, *args, **kwargs):
+        if args and args[0] == device:
+            assert kwargs["non_blocking"]
+            return source
+        return to(source, *args, **kwargs)
+
+    monkeypatch.setattr(torch, "empty", lambda *args, pin_memory=False, **kwargs: empty(*args, **kwargs))
+    monkeypatch.setattr(torch, "tensor", lambda *args, pin_memory=False, **kwargs: tensor(*args, **kwargs))
+    monkeypatch.setattr(torch.Tensor, "to", delayed_to)
+    monkeypatch.setattr(adamw_bf16, "_tensors_per_launch", lambda _: _MAX_TENSORS_PER_LAUNCH)
+    monkeypatch.setattr(adamw_bf16, "_launch_fused", lambda _, index, scalars, *args: staged.append((index, scalars)))
+
+    param = torch.zeros(32, dtype=torch.bfloat16)
+    for seed in range(33):
+        hparams = (*_HPARAMS[:2], seed / 64, *_HPARAMS[3:])
+        update = _update(param, seed, hparams=hparams)
+        adamw_bf16._fused_adam_bf16_step(
+            [update._replace(tensors=tuple(CudaShard(role) for role in update.tensors))], None, None
+        )
+
+    for seed, (index, scalars) in enumerate(staged):
+        assert index[_ROW_SEED.value, 0].item() == seed
+        assert scalars[2, 0].item() == seed / 64
+
+
 @pytest.fixture
 def capability(monkeypatch):
     _tensors_per_launch.cache_clear()

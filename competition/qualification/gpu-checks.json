@@ -1,0 +1,70 @@
+{
+  "head": "871fff50f233b3b480e439e58dc0ff9618282b35",
+  "records": [
+    {
+      "case": "sparse-qwen4",
+      "file": "kernels/test_block_sparse_attention.py",
+      "args": [
+        "--shapes",
+        "qwen4"
+      ],
+      "rc": 0,
+      "seconds": 47.053408129999994,
+      "valid": true,
+      "payload": {
+        "status": "pass",
+        "checks": {
+          "qwen4_fills_the_budget[one-document-4096]": true,
+          "qwen4_matches_fp64[one-document-4096-torch.bfloat16]": true,
+          "qwen4_matches_tiled[one-document-4096-torch.bfloat16]": true,
+          "qwen4_matches_fp64[one-document-4096-torch.float16]": true,
+          "qwen4_matches_tiled[one-document-4096-torch.float16]": true,
+          "qwen4_fills_the_budget[packed-8192]": true,
+          "qwen4_matches_fp64[packed-8192-torch.bfloat16]": true,
+          "qwen4_matches_tiled[packed-8192-torch.bfloat16]": true,
+          "qwen4_matches_fp64[packed-8192-torch.float16]": true,
+          "qwen4_matches_tiled[packed-8192-torch.float16]": true,
+          "qwen4_fills_the_budget[right-padded-4096]": true,
+          "qwen4_matches_fp64[right-padded-4096-torch.bfloat16]": true,
+          "qwen4_matches_tiled[right-padded-4096-torch.bfloat16]": true,
+          "qwen4_matches_fp64[right-padded-4096-torch.float16]": true,
+          "qwen4_matches_tiled[right-padded-4096-torch.float16]": true,
+          "qwen4_fills_the_budget[left-padded-4096]": true,
+          "qwen4_matches_fp64[left-padded-4096-torch.bfloat16]": true,
+          "qwen4_matches_tiled[left-padded-4096-torch.bfloat16]": true,
+          "qwen4_matches_fp64[left-padded-4096-torch.float16]": true,
+          "qwen4_matches_tiled[left-padded-4096-torch.float16]": true,
+          "qwen4_no_compile_after_warm_up": true
+        },
+        "metrics": {}
+      }
+    },
+    {
+      "case": "fla-l2",
+      "file": "kernels/test_fla_l2norm_constant_nb.py",
+      "args": [],
+      "rc": 1,
+      "seconds": 289.969380353,
+      "valid": false,
+      "payload": {
+        "status": "fail",
+        "checks": {
+          "stock_compiles_per_bucket": true,
+          "one_binary_and_one_pick": true,
+          "values_match_stock": false,
+          "negative_control": true
+        },
+        "metrics": {}
+      }
+    },
+    {
+      "case": "sparse-core",
+      "file": "kernels/test_block_sparse_attention.py",
+      "args": [],
+      "rc": 124,
+      "seconds": 166.853987098,
+      "valid": false,
+      "payload": {}
+    }
+  ]
+}

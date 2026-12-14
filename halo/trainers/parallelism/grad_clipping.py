@@ -13,6 +13,7 @@ from torch.distributed.tensor import DTensor
 
 from halo.distributed.mesh import MeshDim, dp_group, mesh_dim_names, tp_group
 from halo.hardware import current_device
+from halo.kernels.grad_norm import multi_tensor_l2_norm_sq
 from halo.trainers.parallelism.ep_layers import require_ep_config
 
 
@@ -50,8 +51,7 @@ def local_grad_norm_sq(shards: list[torch.Tensor], *, device) -> torch.Tensor:
     empty list returns a zero, since every caller reduces the result across ranks."""
     if not shards:
         return torch.zeros((), device=device, dtype=torch.float32)
-    norms = torch._foreach_norm(shards, dtype=torch.float32)
-    return torch.linalg.vector_norm(torch.stack(norms)).pow(2).to(device)
+    return multi_tensor_l2_norm_sq(shards, device=device)
 
 
 def clip_coefficient(max_norm: float | torch.Tensor, total_norm: torch.Tensor) -> torch.Tensor:
@@ -93,7 +93,9 @@ class GradientClippingMixin:
                 "diverge. Load the model with EP patching (via load_distributed_model), or drop "
                 "expert_parallel_size for a dense model."
             )
-        require_ep_config(self._ep_config)
+        ep_cfg = require_ep_config(self._ep_config)
+        if not ep_cfg.sweep_reduces_across_replicas and ep_cfg.uses_backward_grad_hooks and ep_cfg.has_grad_sync_peers:
+            ep_cfg._defer_router_grad_sync = True
 
         def sync(params: list) -> None:
             # Before the norm, so the clip runs on fully-synced grads and matches on every rank.
@@ -154,6 +156,21 @@ class GradientClippingMixin:
         optimizer = getattr(optimizer, "optimizer", optimizer)  # accelerate's AcceleratedOptimizer wrapper
         if optimizer is None or not hasattr(optimizer, "defer_grad_scale"):
             return None
+        caches = getattr(self, "_param_id_caches", None)
+        group_sig = tuple(len(group["params"]) for group in optimizer.param_groups)
+        cached = caches.get("opt_param_ids") if caches is not None else None
+        if cached is not None and cached[0] is optimizer and cached[1] == group_sig:
+            opt_all_ids = cached[2]
+        else:
+            opt_all_ids = {id(p) for group in optimizer.param_groups for p in group["params"]}
+            if caches is not None:
+                caches["opt_param_ids"] = (optimizer, group_sig, opt_all_ids)
+        # Fast path: when clipped and stepped cover the exact same parameter objects, their non-None grad subsets
+        # are guaranteed identical without building two per-step sets.
+        if len(params) == len(opt_all_ids):
+            clipped_ids = {id(p) for p in params}
+            if clipped_ids == opt_all_ids:
+                return optimizer
         clipped = {id(p) for p in params if p.grad is not None}
         stepped = {id(p) for group in optimizer.param_groups for p in group["params"] if p.grad is not None}
         return optimizer if clipped == stepped else None
@@ -174,16 +191,20 @@ class GradientClippingMixin:
         elif self._fsdp_wrapped:
             # Off the first non-expert DTensor *parameter*, which exists in identical order on every rank
             # (unlike the first non-None grad); without one, the stage group, never a cross-stage reduce.
-            expert_ids = self._get_sharded_expert_param_ids()
-            sharded = next(
-                (
-                    p
-                    for p in self._top_level_model().parameters()
-                    if id(p) not in expert_ids and isinstance(p, DTensor)
-                ),
-                None,
-            )
-            group = self._pp_stage_group if sharded is None else self._fsdp_shard_group(sharded.device_mesh)
+            model = self._top_level_model()
+            caches = getattr(self, "_param_id_caches", None)
+            cached = caches.get("fsdp_norm_group") if caches is not None else None
+            if cached is not None and cached[0] is model:
+                group = cached[1]
+            else:
+                expert_ids = self._get_sharded_expert_param_ids()
+                sharded = next(
+                    (p for p in model.parameters() if id(p) not in expert_ids and isinstance(p, DTensor)),
+                    None,
+                )
+                group = self._pp_stage_group if sharded is None else self._fsdp_shard_group(sharded.device_mesh)
+                if caches is not None:
+                    caches["fsdp_norm_group"] = (model, group)
             dist.all_reduce(norm_sq["fsdp_full"], op=dist.ReduceOp.SUM, group=group)
             total_norm_sq = total_norm_sq + norm_sq["fsdp_full"]
 
@@ -204,9 +225,15 @@ class GradientClippingMixin:
     def _bucket_grad_shards(self, params: list[nn.Parameter]) -> dict[str, list[torch.Tensor]]:
         """Every bucket is declared so an empty one still joins its reduce: ``expert`` (EP/ETP-distributed shards),
         ``fsdp_full`` (EP-only / EP+CP FSDP2, no device mesh), the TP buckets, ``other`` (replicated)."""
-        expert_ids = self._get_sharded_expert_param_ids()
-        # Plain tensors the TP plan sharded by hand (GptOss sinks): disjoint slices, not replicas.
-        tp_sharded_plain_ids = self._tp_sharded_plain_param_ids()
+        caches = getattr(self, "_param_id_caches", None)
+        bucket_cache: dict[tuple[int, type], tuple[str, bool]] | None = None
+        if caches is not None:
+            bucket_cache = caches.get("grad_norm_buckets")
+            if bucket_cache is None:
+                bucket_cache = {}
+                caches["grad_norm_buckets"] = bucket_cache
+        expert_ids: set[int] | None = None
+        tp_sharded_plain_ids: set[int] | None = None
         shards: dict[str, list[torch.Tensor]] = {
             name: [] for name in ("expert", "fsdp_full", "tp1d", "tp2d", "dp", "other")
         }
@@ -214,16 +241,27 @@ class GradientClippingMixin:
             grad = param.grad
             if grad is None:
                 continue
-            is_dtensor = isinstance(grad, DTensor)
-            tp_disjoint = id(param) in tp_sharded_plain_ids
-            if id(param) in expert_ids:
-                bucket = "expert"
-            elif is_dtensor and self._device_mesh is None:
-                bucket = "fsdp_full"
-            elif is_dtensor or tp_disjoint:
-                bucket = self._sharded_grad_bucket(grad, tp_disjoint)
+            key = (id(param), type(grad))
+            cached_entry = bucket_cache.get(key) if bucket_cache is not None else None
+            if cached_entry is not None:
+                bucket, is_dtensor = cached_entry
             else:
-                bucket = "other"
+                if expert_ids is None:
+                    expert_ids = self._get_sharded_expert_param_ids()
+                    # Plain tensors the TP plan sharded by hand (GptOss sinks): disjoint slices, not replicas.
+                    tp_sharded_plain_ids = self._tp_sharded_plain_param_ids()
+                is_dtensor = isinstance(grad, DTensor)
+                tp_disjoint = id(param) in tp_sharded_plain_ids
+                if id(param) in expert_ids:
+                    bucket = "expert"
+                elif is_dtensor and self._device_mesh is None:
+                    bucket = "fsdp_full"
+                elif is_dtensor or tp_disjoint:
+                    bucket = self._sharded_grad_bucket(grad, tp_disjoint)
+                else:
+                    bucket = "other"
+                if bucket_cache is not None:
+                    bucket_cache[key] = (bucket, is_dtensor)
             shards[bucket].append(grad._local_tensor if is_dtensor else grad)
         return shards
 

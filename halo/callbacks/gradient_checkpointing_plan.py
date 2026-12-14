@@ -18,9 +18,11 @@ from transformers import TrainerCallback
 from halo.checkpoint.atomic import staged_file
 from halo.checkpoint.format import RUN_PLAN_FILE
 from halo.distributed.parallelism_config import ParallelismConfig
+from halo.env import env_flag
 from halo.hardware import detect_gpu_model
 from halo.models.gradient_checkpointing import in_backward_pass
 from halo.models.gradient_checkpointing_plan import (
+    CHECKPOINTING_OFF,
     PLAN_OFF_REMEDY,
     RUN_PLAN_VERSION,
     GradientCheckpointingPlan,
@@ -28,6 +30,7 @@ from halo.models.gradient_checkpointing_plan import (
     StepMemory,
     apply_checkpointing_policy,
     candidate_policies,
+    checkpointed_layer_count,
     fingerprint_mismatches,
     plan_budget_bytes,
     plan_layers,
@@ -36,6 +39,7 @@ from halo.models.gradient_checkpointing_plan import (
     resolve_policy,
 )
 from halo.models.introspection.loops import is_looped
+from halo.models.introspection.unwrapping import base_transformers_model
 from halo.runtime.consensus import (
     DeferredRankFailure,
     barrier_on_exit,
@@ -385,3 +389,104 @@ def build_gradient_checkpointing_plan_callback(
     )
     floor_index = restore_recompute_floor(training_config.output_dir, fingerprint, context.num_layers)
     return GradientCheckpointingPlanCallback(context, total_device_bytes=total_device_bytes, floor_index=floor_index)
+
+
+_ADAPTIVE_MICROBATCH_GC_ENABLED = env_flag("HALO_ADAPTIVE_GC", True)
+# Conservative per-token, per-uncheckpointed-layer activation footprint multiplier in units of hidden_size * 2 bytes.
+_ACTIVATION_BYTES_PER_HIDDEN_ELEMENT = 32
+_ADAPTIVE_DENSE_BUDGET_FRACTION = 0.88
+_ADAPTIVE_EP_BUDGET_FRACTION = 0.85
+
+
+class AdaptiveMicrobatchGC:
+    """Per-microbatch activation checkpointing policy for variable-length training (e.g. Offline GRPO).
+
+    Runs Steps 1–2 fully checkpointed (``every_n_layers=1``) so calibration captures the true post-optimizer
+    steady-state peak memory (weights, optimizer states, DeepEP/FSDP buffers, transient wgrads) without
+    uncheckpointed activation spikes polluting ``_base_peak_bytes``, then from Step 3 onward picks the least-recompute
+    policy from :func:`candidate_policies` that fits within the remaining GPU headroom across all ranks.
+    """
+
+    def __init__(self, model: torch.nn.Module, *, ep_group_size: int) -> None:
+        self._layers = plan_layers(model)
+        self._num_layers = len(self._layers)
+        self._policies = candidate_policies(self._num_layers) if self._num_layers else [1]
+        self._ep_group_size = ep_group_size
+        self._calibrated = False
+        self._track_peak = True
+        self._base_peak_bytes = 0
+        self._total_device_bytes = 0
+        self._active_policy: int | None = None
+        cfg = getattr(base_transformers_model(model), "config", None)
+        text_cfg = getattr(cfg, "text_config", cfg)
+        hidden = int(getattr(text_cfg, "hidden_size", 4096) or 4096)
+        self._bytes_per_tok_per_layer = hidden * 2 * _ACTIVATION_BYTES_PER_HIDDEN_ELEMENT
+
+    @property
+    def active(self) -> bool:
+        return (
+            _ADAPTIVE_MICROBATCH_GC_ENABLED
+            and self._num_layers > 0
+            and torch.cuda.is_available()
+            and any(layer.gradient_checkpointing for layer in self._layers)
+        )
+
+    def observe_peak(self) -> None:
+        """Record the CUDA peak allocated bytes before end-of-step metrics callbacks reset peak stats.
+
+        Captures both Step 1 (pre-optimizer peak) and Step 2 (post-optimizer steady-state peak) so larger
+        microbatches budget against the true steady-state footprint.
+        """
+        if not _ADAPTIVE_MICROBATCH_GC_ENABLED or not self._track_peak or not torch.cuda.is_available():
+            return
+        self._base_peak_bytes = max(self._base_peak_bytes, torch.cuda.max_memory_allocated())
+
+    def prepare_microbatch(self, num_tokens: int, *, global_step: int) -> int:
+        """Select and apply a rank-agreed ``every_n_layers`` for this microbatch; returns the chosen policy."""
+        # training_step runs once per microbatch. Only global_step advances with the optimizer.
+        # Keep Steps 1–2 (global_step < 2) fully checkpointed so observe_peak() records the true post-optimizer
+        # checkpointed baseline peak rather than an uncheckpointed activation spike from Step 2.
+        self._track_peak = global_step < 2
+        if not _ADAPTIVE_MICROBATCH_GC_ENABLED or self._num_layers == 0 or global_step < 2:
+            return 1
+        if not self._calibrated:
+            device = torch.cuda.current_device()
+            self._total_device_bytes = torch.cuda.get_device_properties(device).total_memory
+            fallback_peak = torch.cuda.max_memory_allocated(device) if self._base_peak_bytes == 0 else 0
+            self._base_peak_bytes = max(
+                self._base_peak_bytes,
+                fallback_peak,
+                torch.cuda.memory_allocated(device),
+            )
+            self._calibrated = True
+            if is_global_main_process():
+                gib = 1024**3
+                logger.info(
+                    f"AdaptiveMicrobatchGC calibrated: layers={self._num_layers}, "
+                    f"base_peak={self._base_peak_bytes / gib:.2f} GiB, "
+                    f"total={self._total_device_bytes / gib:.2f} GiB, "
+                    f"bytes_per_tok_per_layer={self._bytes_per_tok_per_layer}"
+                )
+        fraction = _ADAPTIVE_EP_BUDGET_FRACTION if self._ep_group_size > 1 else _ADAPTIVE_DENSE_BUDGET_FRACTION
+        budget_bytes = int(self._total_device_bytes * fraction)
+        headroom = max(0, budget_bytes - max(self._base_peak_bytes, torch.cuda.memory_allocated()))
+        local_idx = len(self._policies) - 1
+        for idx, k in enumerate(self._policies):
+            uncheckpointed = self._num_layers - checkpointed_layer_count(self._num_layers, k)
+            if uncheckpointed * num_tokens * self._bytes_per_tok_per_layer <= headroom:
+                local_idx = idx
+                break
+        agreed_idx = rank_max([local_idx])[0]
+        policy = self._policies[agreed_idx]
+        if policy != self._active_policy:
+            for index, layer in enumerate(self._layers):
+                layer.gradient_checkpointing = policy != CHECKPOINTING_OFF and index % policy == 0
+            if is_global_main_process():
+                ckpt = checkpointed_layer_count(self._num_layers, policy)
+                logger.info(
+                    f"AdaptiveMicrobatchGC policy -> every_n_layers={policy} "
+                    f"({ckpt}/{self._num_layers} layers checkpointed, tokens={num_tokens}, "
+                    f"headroom={headroom / (1024**3):.2f} GiB)"
+                )
+            self._active_policy = policy
+        return policy

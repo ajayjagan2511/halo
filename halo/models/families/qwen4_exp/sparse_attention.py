@@ -10,6 +10,7 @@ from typing import Literal, get_args
 import torch
 import torch.nn.functional as F
 import transformers.models.qwen4_exp.modeling_qwen4_exp as qwen4_exp_modeling
+import transformers.models.qwen4_moe.modeling_qwen4_moe as qwen4_moe_modeling
 from torch import nn
 from torch.autograd.function import once_differentiable
 from triton.errors import TritonError
@@ -45,12 +46,14 @@ class QSASelection:
     """``blocks[row, query]`` holds block indices counted from the document's first key, ``-1`` in unused slots; the
     keys after the last complete block are always attended. ``spans[row, query]`` is ``(first, visible)``: the
     document's first unpadded key and how many keys the query sees from it, which the kernel reads in place of
-    ``documents``. A query's valid slots are a prefix of ``blocks``, ``min(visible // ratio, block_topk)`` long."""
+    ``documents``. A query's valid slots are a prefix of ``blocks``, ``min(visible // ratio, block_topk)`` long.
+    A full selection keeps only the spans and the configured budget. Its block IDs are consecutive from zero."""
 
     documents: tuple[RowDocument, ...]
-    blocks: torch.Tensor
+    blocks: torch.Tensor | None
     spans: torch.Tensor
     compress_ratio: int
+    full_block_budget: int | None = None
 
 
 def _block_scores(queries: torch.Tensor, pooled: torch.Tensor) -> torch.Tensor:
@@ -63,6 +66,57 @@ def _visible_keys(doc: RowDocument, lo: int, hi: int, device: torch.device) -> t
     """Per query of ``[lo, hi)``, how many of the document's keys it sees: those up to itself, none for a padding
     query, which transformers' indexer gives no key."""
     return doc.visible_keys(lo, hi, device) * (torch.arange(lo, hi, device=device) < doc.key_stop)
+
+
+def build_full_qsa_selection(
+    documents: tuple[RowDocument, ...], shape: tuple[int, int], ratio: int, budget: int, device: torch.device
+) -> QSASelection | None:
+    """The input's exact selection when each document fits every available block slot."""
+    block_topk = budget // ratio
+    most_blocks = max(((doc.key_stop - doc.key_start) // ratio for doc in documents), default=0)
+    if not documents or most_blocks > block_topk:
+        return None
+    batch, length = shape
+    if len(documents) == batch and all(
+        doc.row == row and doc.start == 0 and doc.stop == length for row, doc in enumerate(documents)
+    ):
+        # Ordinary padded batches have one span per row. Build them without per-row tensor launches.
+        boundaries = torch.tensor(
+            [(doc.key_start, doc.key_stop) for doc in documents], dtype=torch.int32, device="cpu"
+        )
+        first, stop = boundaries.to(device, non_blocking=True).unbind(dim=1)
+        positions = torch.arange(length, dtype=torch.int32, device=device)
+        visible = (positions - first[:, None] + 1).clamp_min(0) * (positions < stop[:, None])
+        spans = torch.stack((first[:, None].expand_as(visible), visible), dim=-1)
+        return QSASelection(documents, None, spans, ratio, full_block_budget=block_topk)
+    spans = torch.zeros(*shape, 2, dtype=torch.int32, device=device)
+    for doc in documents:
+        visible = _visible_keys(doc, doc.start, doc.stop, device)
+        spans[doc.row, doc.start : doc.stop, 0] = doc.key_start
+        spans[doc.row, doc.start : doc.stop, 1] = visible
+    return QSASelection(documents, None, spans, ratio, full_block_budget=block_topk)
+
+
+def _has_unhooked_stock_forward(module: nn.Module, module_types: tuple[type, ...]) -> bool:
+    return (
+        type(module) in module_types
+        and not nn.modules.module._global_forward_pre_hooks
+        and not nn.modules.module._global_forward_hooks
+        and "forward" not in module.__dict__
+        and not module._forward_hooks
+        and not module._forward_pre_hooks
+        and all(type(parameter) is nn.Parameter for parameter in module.parameters())
+    )
+
+
+_STOCK_INDEXER_NORMS = (qwen4_exp_modeling.Qwen4ExpTextRMSNorm, qwen4_moe_modeling.Qwen4MoeTextRMSNorm)
+
+
+def _has_unhooked_stock_indexer(indexer: nn.Module) -> bool:
+    """Skipping unused scores is safe only when their modules have no adapter or sharding hooks."""
+    return _has_unhooked_stock_forward(indexer.index_qk_proj, (nn.Linear,)) and all(
+        _has_unhooked_stock_forward(norm, _STOCK_INDEXER_NORMS) for norm in (indexer.q_layernorm, indexer.k_layernorm)
+    )
 
 
 def _rescore_like_transformers(
@@ -104,6 +158,12 @@ def _select_tile(
     return selected, sparse & (values[:, block_topk - 1] == values[:, block_topk])
 
 
+def _normalized_pooled_keys(indexer: nn.Module, keys: torch.Tensor, doc: RowDocument, count: int) -> torch.Tensor:
+    ratio, head_dim = indexer.compress_ratio, indexer.index_head_dim
+    block_keys = keys[doc.row, doc.key_start : doc.key_start + count * ratio].contiguous().view(count, ratio, head_dim)
+    return indexer.k_layernorm(block_keys.float().mean(dim=1).to(keys.dtype))
+
+
 @torch.no_grad()
 def _compute_selection(
     indexer: nn.Module,
@@ -111,6 +171,9 @@ def _compute_selection(
     position_embeddings: tuple[torch.Tensor, torch.Tensor],
     seq_idx: torch.Tensor | None,
     attention_mask: torch.Tensor | None,
+    documents: tuple[RowDocument, ...] | None = None,
+    *,
+    full_selection: QSASelection | None = None,
 ) -> QSASelection:
     batch, length, _ = hidden_states.shape
     head_dim, ratio = indexer.index_head_dim, indexer.compress_ratio
@@ -120,21 +183,35 @@ def _compute_selection(
             f"QSA pools one indexer key head per block, got indexer_kv_heads={indexer.index_kv_heads}: the config "
             f"must set indexer_kv_heads=1."
         )
-    cos, sin = position_embeddings
     queries, keys = torch.split(
         indexer.index_qk_proj(hidden_states),
         [indexer.index_n_heads * head_dim, indexer.index_kv_heads * head_dim],
         dim=-1,
     )
+    if full_selection is not None:
+        # A hooked projection may still run while the stock norms have no observable work.
+        if not _has_unhooked_stock_forward(indexer.q_layernorm, _STOCK_INDEXER_NORMS):
+            indexer.q_layernorm(queries.reshape(batch, length, -1, head_dim))
+        if not _has_unhooked_stock_forward(indexer.k_layernorm, _STOCK_INDEXER_NORMS):
+            keys = keys.reshape(batch, length, head_dim)
+            for doc in full_selection.documents:
+                count = (doc.key_stop - doc.key_start) // ratio
+                if count:
+                    _normalized_pooled_keys(indexer, keys, doc, count)
+        return full_selection
+
+    cos, sin = position_embeddings
     queries = indexer.q_layernorm(queries.reshape(batch, length, -1, head_dim))
-    queries = qwen4_exp_modeling.apply_rotary_pos_emb(queries, cos=cos, sin=sin, unsqueeze_dim=2)
     keys = keys.reshape(batch, length, head_dim)
 
-    documents = row_documents(seq_idx, attention_mask, batch, length, hidden_states.device)
+    if documents is None:
+        documents = row_documents(seq_idx, attention_mask, batch, length, hidden_states.device)
     most_blocks = max((doc.key_stop - doc.key_start) // ratio for doc in documents)
     index_dtype = torch.int16 if most_blocks <= torch.iinfo(torch.int16).max else torch.int32
     blocks = torch.full((batch, length, block_topk), -1, dtype=index_dtype, device=hidden_states.device)
     spans = torch.zeros(batch, length, 2, dtype=torch.int32, device=hidden_states.device)
+    columns = torch.arange(block_topk, device=hidden_states.device)
+    queries_rotated = False
     for doc in documents:
         visible = _visible_keys(doc, doc.start, doc.stop, hidden_states.device)
         spans[doc.row, doc.start : doc.stop, 0] = doc.key_start
@@ -142,13 +219,19 @@ def _compute_selection(
         count = (doc.key_stop - doc.key_start) // ratio
         if count == 0:
             continue
+        pooled = _normalized_pooled_keys(indexer, keys, doc, count)
+        complete = visible // ratio
+        if count <= block_topk:
+            # Keep the projection and norm calls for their hooks. Rotary and scores cannot change the selection.
+            blocks[doc.row, doc.start : doc.stop] = torch.where(columns < complete.unsqueeze(-1), columns, -1)
+            continue
+        if not queries_rotated:
+            queries = qwen4_exp_modeling.apply_rotary_pos_emb(queries, cos=cos, sin=sin, unsqueeze_dim=2)
+            queries_rotated = True
         block_starts = doc.key_start + ratio * torch.arange(count, device=hidden_states.device)
-        pooled = keys[doc.row, doc.key_start : doc.key_start + count * ratio].contiguous().view(count, ratio, head_dim)
-        pooled = indexer.k_layernorm(pooled.float().mean(dim=1).to(keys.dtype))
         pooled = qwen4_exp_modeling.apply_rotary_pos_emb(
             pooled.unsqueeze(1), cos=cos[doc.row, block_starts], sin=sin[doc.row, block_starts]
         ).squeeze(1)
-        complete = visible // ratio
         # Read back once per document, as a host read per tile would stall the device per tile.
         tied = torch.zeros(doc.stop - doc.start, dtype=torch.bool, device=hidden_states.device)
         chunk = _indexer_chunk(count, queries.shape[2])
@@ -180,21 +263,49 @@ def select_qsa_keys(
     position_embeddings: tuple[torch.Tensor, torch.Tensor],
     seq_idx: torch.Tensor | None = None,
     attention_mask: torch.Tensor | None = None,
+    *,
+    documents: tuple[RowDocument, ...] | None = None,
+    full_selection: QSASelection | None = None,
 ) -> QSASelection:
     """Inside a gradient-driven checkpoint the first pass keeps its selection and the recompute reads it back, so the
     backward attends the keys the forward did."""
     scope = active_recompute_scope()
-    if scope is None or not scope.grad_enabled:
-        return _compute_selection(indexer, hidden_states, position_embeddings, seq_idx, attention_mask)
-    cache = scope.slot(indexer, _SELECTION_SLOT)
-    if not scope.is_recompute:
-        cache["selection"] = _compute_selection(indexer, hidden_states, position_embeddings, seq_idx, attention_mask)
-    selection = cache.get("selection")
-    if selection is None or selection.blocks.shape[:2] != hidden_states.shape[:2]:
-        raise RuntimeError(
-            f"{type(indexer).__name__}: the checkpoint recompute found no QSA selection for its "
-            f"{tuple(hidden_states.shape[:2])} row set from the forward it replays."
+    cache = None
+    if scope is not None and scope.grad_enabled:
+        cache = scope.slot(indexer, _SELECTION_SLOT)
+        if scope.is_recompute:
+            selection = cache.get("selection")
+            if selection is None or selection.spans.shape[:2] != hidden_states.shape[:2]:
+                raise RuntimeError(
+                    f"{type(indexer).__name__}: the checkpoint recompute found no QSA selection for its "
+                    f"{tuple(hidden_states.shape[:2])} row set from the forward it replays."
+                )
+            return selection
+    compatible_full_selection = (
+        full_selection is not None
+        and indexer.index_kv_heads == 1
+        and full_selection.spans.shape[:2] == hidden_states.shape[:2]
+        and full_selection.spans.device == hidden_states.device
+        and full_selection.compress_ratio == indexer.compress_ratio
+        and full_selection.full_block_budget == indexer.token_budget // indexer.compress_ratio
+        and (documents is None or documents == full_selection.documents)
+    )
+    if not compatible_full_selection:
+        full_selection = None
+    if full_selection is not None and _has_unhooked_stock_indexer(indexer):
+        selection = full_selection
+    else:
+        selection = _compute_selection(
+            indexer,
+            hidden_states,
+            position_embeddings,
+            seq_idx,
+            attention_mask,
+            documents,
+            full_selection=full_selection,
         )
+    if cache is not None:
+        cache["selection"] = selection
     return selection
 
 
@@ -235,8 +346,12 @@ def _tiles(selection: QSASelection, device: torch.device):
             hi = min(lo + QUERY_TILE, doc.stop)
             keys = doc.tile_keys(hi)
             if keys:
-                visible = _visible_keys(doc, lo, hi, device)
-                mask = _tile_mask(selection.blocks[doc.row, lo:hi], visible, keys, selection.compress_ratio)
+                if selection.blocks is None:
+                    visible = selection.spans[doc.row, lo:hi, 1]
+                    mask = torch.arange(keys, dtype=visible.dtype, device=device) < visible.unsqueeze(-1)
+                else:
+                    visible = _visible_keys(doc, lo, hi, device)
+                    mask = _tile_mask(selection.blocks[doc.row, lo:hi], visible, keys, selection.compress_ratio)
                 yield doc.row, lo, hi, slice(doc.key_start, doc.key_start + keys), mask
 
 
@@ -405,6 +520,8 @@ def qsa_attention_forward(
     attention_mask: torch.Tensor | None = None,
     cache=None,
     seq_idx: torch.Tensor | None = None,
+    qsa_documents: tuple[RowDocument, ...] | None = None,
+    qsa_full_selection: QSASelection | None = None,
     **kwargs,
 ) -> tuple[torch.Tensor, None]:
     """``attention_mask`` is the ``[batch, sequence]`` padding mask or ``None`` and ``seq_idx`` marks the documents."""
@@ -418,7 +535,15 @@ def qsa_attention_forward(
             f"shape {tuple(attention_mask.shape)} for {tuple(hidden_states.shape[:2])} rows: pass the model the "
             "per-layer-type mask mapping."
         )
-    selection = select_qsa_keys(module.indexer, hidden_states, position_embeddings, seq_idx, attention_mask)
+    selection = select_qsa_keys(
+        module.indexer,
+        hidden_states,
+        position_embeddings,
+        seq_idx,
+        attention_mask,
+        documents=qsa_documents,
+        full_selection=qsa_full_selection,
+    )
     input_shape = hidden_states.shape[:-1]
     hidden_shape = (*input_shape, -1, module.head_dim)
     query, gate = torch.chunk(module.q_proj(hidden_states).view(*input_shape, -1, module.head_dim * 2), 2, dim=-1)

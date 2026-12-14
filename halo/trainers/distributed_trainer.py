@@ -578,7 +578,15 @@ class DistributedTrainerMixin(
 
     def _top_level_model(self) -> nn.Module:
         """The full model under accelerate/DDP and ``torch.compile``; its parameters include an untied ``lm_head``."""
-        return unwrap_framework_wrappers(self.model)
+        model = self.model
+        caches = getattr(self, "_param_id_caches", None)
+        cached = caches.get("top_level_model") if caches is not None else None
+        if cached is not None and cached[0] is model:
+            return cached[1]
+        unwrapped = unwrap_framework_wrappers(model)
+        if caches is not None:
+            caches["top_level_model"] = (model, unwrapped)
+        return unwrapped
 
     def get_total_train_batch_size(self, args) -> int:
         """Over the toolkit's DP width: the base Trainer's divisors read state the toolkit never sets and have no PP or

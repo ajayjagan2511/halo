@@ -96,12 +96,17 @@ def _gather_reduce(src: torch.Tensor, inv_map: torch.Tensor, weight: torch.Tenso
     out = torch.empty((n_out, hidden), device=src.device, dtype=src.dtype)
     if n_out == 0:
         return out
-    src = src.contiguous()
+    if not src.is_contiguous():
+        src = src.contiguous()
+    if weight is not None and not weight.is_contiguous():
+        weight = weight.contiguous()
+    if not inv_map.is_contiguous():
+        inv_map = inv_map.contiguous()
     grid = (n_out, triton.cdiv(hidden, _BLOCK_H))
     _gather_reduce_kernel[grid](
         src,
-        weight.contiguous() if weight is not None else src,
-        inv_map.contiguous(),
+        weight if weight is not None else src,
+        inv_map,
         out,
         src.shape[0],
         hidden,
@@ -149,9 +154,14 @@ class MoEWeightedUnpermute(torch.autograd.Function):
     @staticmethod
     def forward(ctx, expert_out, weights, sorted_token_idx, inv_map):
         # The backward kernel indexes both by row with unit strides.
-        expert_out, weights = expert_out.contiguous(), weights.contiguous()
+        if not expert_out.is_contiguous():
+            expert_out = expert_out.contiguous()
+        if not weights.is_contiguous():
+            weights = weights.contiguous()
+        if not sorted_token_idx.is_contiguous():
+            sorted_token_idx = sorted_token_idx.contiguous()
         ctx.weight_grad = ctx.needs_input_grad[1]
-        ctx.save_for_backward(expert_out if ctx.weight_grad else None, weights, sorted_token_idx.contiguous())
+        ctx.save_for_backward(expert_out if ctx.weight_grad else None, weights, sorted_token_idx)
         return gather_reduce_rows(expert_out, inv_map, weights)
 
     @staticmethod

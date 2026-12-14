@@ -44,22 +44,48 @@ def _is_fusable_dtype(x: torch.Tensor) -> bool:
 def _unfusable_reason(module: nn.Module, hyper_input: torch.Tensor) -> str | None:
     """Why the kernels cannot run this call, or ``None``: the module's structure first, then the call's tensor."""
     norm = module.hc_norm
-    present = [
-        linear
-        for linear in (module.input_mix_weight_down, module.input_mix_weight_up, module.block_inject_weight)
-        if linear is not None
-    ]
+    down = module.input_mix_weight_down
+    up = module.input_mix_weight_up
+    inject = module.block_inject_weight
     if norm.group_size != module.hidden_size:
         return f"hc_norm.group_size={norm.group_size} off hidden_size={module.hidden_size}"
-    if any(type(linear) is not nn.Linear or linear.bias is not None for linear in present):
+    if (
+        (down is not None and (type(down) is not nn.Linear or down.bias is not None))
+        or (up is not None and (type(up) is not nn.Linear or up.bias is not None))
+        or (inject is not None and (type(inject) is not nn.Linear or inject.bias is not None))
+    ):
         return "a mix projection that is not a bias-free nn.Linear"
-    if any(
-        m._forward_hooks or m._forward_pre_hooks or m._backward_hooks or m._backward_pre_hooks
-        for m in (norm, *present)
+    if (
+        norm._forward_hooks
+        or norm._forward_pre_hooks
+        or norm._backward_hooks
+        or norm._backward_pre_hooks
+        or (
+            down is not None
+            and (down._forward_hooks or down._forward_pre_hooks or down._backward_hooks or down._backward_pre_hooks)
+        )
+        or (
+            up is not None
+            and (up._forward_hooks or up._forward_pre_hooks or up._backward_hooks or up._backward_pre_hooks)
+        )
+        or (
+            inject is not None
+            and (
+                inject._forward_hooks
+                or inject._forward_pre_hooks
+                or inject._backward_hooks
+                or inject._backward_pre_hooks
+            )
+        )
     ):
         return "a forward or backward hook on the hyper-connection modules"
     # A DTensor parameter is a subclass of Tensor, which this layer cannot import to test for.
-    if any(type(p) is not nn.Parameter for m in (norm, *present) for p in m.parameters()):
+    if (
+        type(norm.weight) is not nn.Parameter
+        or (down is not None and type(down.weight) is not nn.Parameter)
+        or (up is not None and type(up.weight) is not nn.Parameter)
+        or (inject is not None and type(inject.weight) is not nn.Parameter)
+    ):
         return "hyper-connection parameters that are not plain tensors, as sharded DTensors are"
     if not hyper_input.is_cuda or hyper_input.numel() == 0:
         return _EXPECTED_FALLBACK
@@ -67,8 +93,14 @@ def _unfusable_reason(module: nn.Module, hyper_input: torch.Tensor) -> str | Non
         return _EXPECTED_FALLBACK  # upstream's forward raises the ValueError
     if not _is_fusable_dtype(hyper_input):
         return f"stream dtype {hyper_input.dtype} (bf16, fp16 or fp32 matching the active autocast)"
-    if any(linear.weight.dtype != hyper_input.dtype for linear in present):
-        return f"mix weights in {present[0].weight.dtype} where the streams are {hyper_input.dtype}"
+    dtype = hyper_input.dtype
+    if (
+        (down is not None and down.weight.dtype != dtype)
+        or (up is not None and up.weight.dtype != dtype)
+        or (inject is not None and inject.weight.dtype != dtype)
+    ):
+        first = down if down is not None else (up if up is not None else inject)
+        return f"mix weights in {first.weight.dtype} where the streams are {dtype}"
     return None
 
 

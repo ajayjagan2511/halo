@@ -67,7 +67,7 @@ def test_rank_with_no_counters_still_joins_the_collective(recording_dist, counte
         "a rank with no captured router logits issued NO collective on a logging step, while a rank "
         "with counters issues two — that is a NCCL hang"
     )
-    assert recording_dist.calls[0] == (2,), "the first collective must be the 2-element dims agreement"
+    assert recording_dist.calls[0] == (4,), "the first collective must be the 4-element dims/mode/activity agreement"
 
 
 def test_rank_with_counters_agrees_dims_before_reducing_payload(recording_dist):
@@ -75,7 +75,7 @@ def test_rank_with_counters_agrees_dims_before_reducing_payload(recording_dist):
 
     cb.on_step_end(args=None, state=_State(global_step=1), control=None)
 
-    assert recording_dist.calls[0] == (2,), "dims must be agreed before the payload is built"
+    assert recording_dist.calls[0] == (4,), "dims/mode/activity must be agreed before the payload is built"
     assert len(recording_dist.calls) == 2, "expected dims agreement + payload reduce"
 
 
@@ -88,6 +88,93 @@ def test_non_logging_step_issues_no_collective_on_any_rank(recording_dist):
 
     assert recording_dist.calls == [], "a non-logging step must issue no collective at all"
     assert torch.equal(cb._counters[0], torch.zeros(4)), "counters must still be zeroed each step"
+
+
+def test_dynamic_model_output_hook_handles_growing_layer_count(recording_dist):
+    """Model-output fallback has no static router layout and must re-agree shape when layer count grows."""
+    cb = MoEMetricsCallback(topk=1)
+    model = torch.nn.Linear(1, 1)
+    model.train()
+    cb._model_output_hook(model, None, {"router_logits": (torch.randn(1, 4),)})
+    cb.on_step_end(args=None, state=_State(global_step=1), control=None)
+    assert recording_dist.calls[-1] == (1, 4)
+
+    cb._model_output_hook(model, None, {"router_logits": (torch.randn(1, 4), torch.randn(1, 4))})
+    cb.on_step_end(args=None, state=_State(global_step=2), control=None)
+    assert recording_dist.calls[-1] == (2, 4)
+
+
+def test_partial_counters_growing_expert_width_does_not_crash(recording_dist):
+    """Activating a wider second router on step 2 must not fail with a size mismatch."""
+    cb = _callback([torch.ones(4), None])
+    cb.on_step_end(args=None, state=_State(global_step=1), control=None)
+    assert recording_dist.calls[-1] == (2, 4)
+
+    cb._counters = [torch.ones(4), torch.ones(8)]
+    cb.on_step_end(args=None, state=_State(global_step=2), control=None)
+    assert recording_dist.calls[-1] == (2, 8)
+
+
+def test_static_router_layout_caches_complete_shape_after_step_one(recording_dist):
+    """When all routers have a static width established upfront, step 2 skips rank_max and still fits later routers."""
+    cb = _callback([torch.ones(4), None])
+    cb._static_layout = (2, 8)
+
+    cb.on_step_end(args=None, state=_State(global_step=1), control=None)
+    assert recording_dist.calls == [(4,), (2, 8)]
+
+    cb._counters = [torch.ones(4), torch.ones(8)]
+    cb.on_step_end(args=None, state=_State(global_step=2), control=None)
+    assert recording_dist.calls == [(4,), (2, 8), (2, 8)]
+
+
+def test_mixed_static_and_dynamic_ranks_keep_identical_collective_sequence(monkeypatch):
+    """If one rank has a static layout and a peer in the same group is dynamic, neither rank caches so step 2 keeps
+    identical MAX + SUM collective order on both ranks."""
+    static_cb = _callback([torch.ones(4)])
+    static_cb._static_layout = (1, 4)
+    dynamic_cb = _callback([torch.ones(4)])
+    assert dynamic_cb._static_layout is None
+
+    static_calls: list[tuple[str, tuple[int, ...]]] = []
+    dynamic_calls: list[tuple[str, tuple[int, ...]]] = []
+
+    class _GroupDist:
+        ReduceOp = torch.distributed.ReduceOp
+
+        def __init__(self, log):
+            self._log = log
+
+        def get_world_size(self):
+            return 2
+
+        def all_reduce(self, tensor, op=None, group=None):
+            self._log.append(("SUM", tuple(tensor.shape)))
+
+    def _run_step(step: int):
+        pending_max: list[list[int]] = []
+
+        def _capture_max(cb, log):
+            def _rm(values, group=None):
+                log.append(("MAX", (len(values),)))
+                pending_max.append(list(values))
+                # World max across both ranks in the group: [1, 4, 1 (dynamic), 1 (active)].
+                return [max(values[0], 1), max(values[1], 4), 1, 1]
+
+            return _rm
+
+        for cb, log in ((static_cb, static_calls), (dynamic_cb, dynamic_calls)):
+            stub = _GroupDist(log)
+            monkeypatch.setattr(moe_metrics, "dist", stub)
+            monkeypatch.setattr(moe_metrics, "rank_max", _capture_max(cb, log))
+            monkeypatch.setattr(moe_metrics, "get_global_world_size", stub.get_world_size)
+            cb.on_step_end(args=None, state=_State(global_step=step), control=None)
+
+    _run_step(1)
+    _run_step(2)
+    assert static_cb._cached_shape is None
+    assert dynamic_cb._cached_shape is None
+    assert static_calls == dynamic_calls == [("MAX", (4,)), ("SUM", (1, 4)), ("MAX", (4,)), ("SUM", (1, 4))]
 
 
 if __name__ == "__main__":

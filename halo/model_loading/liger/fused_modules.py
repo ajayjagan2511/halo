@@ -76,21 +76,45 @@ def _norm_epsilon(module: nn.Module) -> float:
 
 
 def native_rms_norm_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-    """``x * rsqrt(mean(x²) + eps) * w`` through torch's fused kernel. Gemma mode multiplies the weight inside it in
-    fp32; llama mode casts the normalized activations back first and multiplies in the activation dtype."""
+    """``x * rsqrt(mean(x²) + eps) * (offset + w)`` through torch's fused kernel. Gemma mode multiplies the weight
+    inside it in fp32; llama mode casts the normalized activations back first and multiplies in the activation dtype.
+    Grouped norms (``group_size is not None``) reduce per group before scaling."""
     weight = self.weight if getattr(self, "with_scale", True) else None
-    shape, eps = (hidden_states.shape[-1],), _norm_epsilon(self)
+    offset = getattr(self, "native_rms_offset", 0.0)
+    eps = _norm_epsilon(self)
+    group_size = getattr(self, "group_size", None)
+    if group_size is not None:
+        streams = hidden_states.shape[-1] // group_size
+        grouped = hidden_states.reshape(*hidden_states.shape[:-1], streams, group_size)
+        if self.native_rms_casting_mode == "llama":
+            normed = torch.nn.functional.rms_norm(grouped, (group_size,), None, eps).flatten(-2)
+            if weight is None:
+                return normed
+            return (weight + offset) * normed if offset else weight * normed
+        normed = torch.nn.functional.rms_norm(grouped.float(), (group_size,), None, eps).flatten(-2)
+        if weight is None:
+            return normed.type_as(hidden_states)
+        scale = weight.float() + offset if offset else weight.float()
+        return (normed * scale).type_as(hidden_states)
+    shape = (hidden_states.shape[-1],)
     if self.native_rms_casting_mode == "llama":
         normed = torch.nn.functional.rms_norm(hidden_states, shape, None, eps)
-        return normed if weight is None else weight * normed
+        if weight is None:
+            return normed
+        return (weight + offset) * normed if offset else weight * normed
+    if offset and weight is not None:
+        return torch.nn.functional.rms_norm(hidden_states.float(), shape, weight.float() + offset, eps).type_as(
+            hidden_states
+        )
     if weight is not None and weight.dtype != hidden_states.dtype:
         return torch.nn.functional.rms_norm(hidden_states.float(), shape, weight.float(), eps).type_as(hidden_states)
     return torch.nn.functional.rms_norm(hidden_states, shape, weight, eps)
 
 
-def _native_rms_norm_class(original: type, *, casting_mode: str) -> type:
+def _native_rms_norm_class(original: type, *, casting_mode: str, offset: float = 0.0) -> type:
     class _NativeRMSNorm(original):
         native_rms_casting_mode = casting_mode
+        native_rms_offset = offset
         forward = native_rms_norm_forward
 
     return _rebrand(_NativeRMSNorm, original, "rms_norm")
@@ -120,7 +144,7 @@ def _liger_rms_norm_class(original: type, *, offset: float, casting_mode: str) -
 
 def _rms_norm_class(original: type, spec: LigerFamilySpec) -> type:
     if spec.rms_norm_kernel == "native":
-        return _native_rms_norm_class(original, casting_mode=spec.rms_norm_casting_mode)
+        return _native_rms_norm_class(original, casting_mode=spec.rms_norm_casting_mode, offset=spec.rms_norm_offset)
     return _liger_rms_norm_class(original, offset=spec.rms_norm_offset, casting_mode=spec.rms_norm_casting_mode)
 
 
@@ -237,6 +261,7 @@ def apply_fused_modules_to_model(model, spec: LigerFamilySpec, flags: dict) -> N
             if name in spec.rms_norm:
                 if spec.rms_norm_kernel == "native":
                     module.native_rms_casting_mode = spec.rms_norm_casting_mode
+                    module.native_rms_offset = spec.rms_norm_offset
                     _bind_forward(module, native_rms_norm_forward)
                 else:
                     _configure_liger_rms_norm(

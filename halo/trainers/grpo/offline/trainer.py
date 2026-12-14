@@ -35,6 +35,7 @@ from transformers import (
 )
 from trl.trainer.utils import disable_dropout_in_model, selective_log_softmax
 
+from halo.callbacks.gradient_checkpointing_plan import AdaptiveMicrobatchGC
 from halo.callbacks.variable_scheduler import VariableSchedulerCallback
 from halo.configs.grpo_offline import OfflineGRPOConfig
 from halo.data.collators.offline_grpo import (
@@ -46,14 +47,23 @@ from halo.data.collators.offline_grpo import (
 )
 from halo.distributed.context_parallel.sequence_chunks import cp_chunk_bounds, cp_sum_rows
 from halo.distributed.parallelism_config import ParallelismConfig
+from halo.env import env_flag
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, loss_token_counts_per_row
+from halo.kernels.triton_specialization import disable_variable_row_specialization
 from halo.model_loading.parallel.frozen_models import place_and_freeze
 from halo.model_loading.parallel.peft_setup import peft_bf16_autocast, prepare_policy_model
 from halo.model_loading.parallel.whole_model import resolve_trainer_model
 from halo.models.attention.selection import effective_attn_implementation
+from halo.models.families.qwen4_exp.ngram_prefetch import (
+    NGRAM_PREFETCH_KEY,
+    NGramWorkerGatherer,
+    active_ngram_prefetch,
+    extract_ngram_prefetch_specs,
+    get_ngram_prefetch_stats,
+)
 from halo.models.introspection.context_window import is_bounded_length
 from halo.runtime.collectives import all_gather_cat
-from halo.runtime.ranks import is_global_main_process
+from halo.runtime.ranks import get_global_rank, is_global_main_process
 from halo.trainers.construction.training_args_overrides import keep_all_dataset_columns
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
 from halo.trainers.full_logits_memory import LogitsWidth
@@ -67,6 +77,7 @@ from halo.trainers.grpo.objective.offline_loss import (
     offline_loss_normalizer,
     offline_token_objective,
 )
+from halo.trainers.grpo.offline.compact import compact_score
 from halo.trainers.grpo.offline.group_rows import tokenize_offline_splits
 from halo.trainers.grpo.offline.group_sampler import GroupedLoaderMixin
 from halo.trainers.grpo.offline.offline_rules import (
@@ -87,6 +98,35 @@ from halo.trainers.hidden_state_forward import reject_backbone_without_image_inp
 from halo.trainers.metrics.world_metrics import WorldMetrics
 
 logger = logging.getLogger(__name__)
+
+
+class _NGramPrefetchStatsCallback(TrainerCallback):
+    """Logs per-rank DataLoader n-gram prefetch hit/miss/sync-gather counts at the end of training."""
+
+    def __init__(self, collator: OfflineGRPODataCollatorWithPadding):
+        self._collator = collator
+
+    def on_train_end(self, args, state, control, model=None, **kwargs):
+        stats = get_ngram_prefetch_stats()
+        gatherer = self._collator.ngram_gatherer
+        worker_eos = gatherer.specs[0].mask_eos_token_id if gatherer is not None and gatherer.specs else None
+        cfg = getattr(model, "config", None)
+        text_cfg = cfg.get_text_config() if cfg is not None and hasattr(cfg, "get_text_config") else cfg
+        live_eos = getattr(text_cfg, "eos_token_id", None)
+        if isinstance(live_eos, list):
+            live_eos = live_eos[0] if live_eos else None
+        if any(stats.values()):
+            logger.warning(
+                "NGram prefetch rank %d: hits=%d, misses=%d, rejected=%d, sync_gathers=%d, "
+                "worker_mask_eos=%s, live_mask_eos=%s",
+                get_global_rank(),
+                stats["hits"],
+                stats["misses"],
+                stats["rejected"],
+                stats["sync_gathers"],
+                worker_eos,
+                live_eos,
+            )
 
 
 class OfflineGRPOTrainer(
@@ -204,7 +244,16 @@ class OfflineGRPOTrainer(
         elif is_vlm:
             data_collator = OfflineGRPOVLMDataCollatorWithPadding(pad_token_id=self.padding_value, processor=processor)
         else:
-            data_collator = OfflineGRPODataCollatorWithPadding(pad_token_id=self.padding_value)
+            ngram_gatherer = None
+            if args.dataloader_num_workers > 0 and env_flag("HALO_NGRAM_DATALOADER_PREFETCH", default=True):
+                ngram_specs = extract_ngram_prefetch_specs(model)
+                if ngram_specs:
+                    ngram_gatherer = NGramWorkerGatherer(ngram_specs)
+            data_collator = OfflineGRPODataCollatorWithPadding(
+                pad_token_id=self.padding_value, ngram_gatherer=ngram_gatherer
+            )
+            if ngram_gatherer is not None:
+                callbacks = [*(callbacks or []), _NGramPrefetchStatsCallback(data_collator)]
         keep_all_dataset_columns(
             args,
             "OfflineGRPODataCollatorWithPadding requires remove_unused_columns=False (it reads "
@@ -313,6 +362,8 @@ class OfflineGRPOTrainer(
         self._configure_distributed_modes()
         self._reject_unreproducible_chunked_head()
         self._verify_full_logits_fit(self._loss_logits_width())
+        self._warm_full_logits_scorer()
+        self._adaptive_gc = self._build_adaptive_gc()
         if self._precompute_reference:
             self.train_dataset = self._precompute_reference_logps(self.train_dataset, "training")
             if self.eval_dataset is not None:
@@ -320,6 +371,22 @@ class OfflineGRPOTrainer(
             if self.ref_model is not None:
                 self.ref_model.to("cpu")
                 self.ref_model = None
+
+    def _warm_full_logits_scorer(self) -> None:
+        """Disable variable-row Triton specialization on TRL/Liger/FLA kernels and warm TRL's ``selective_log_softmax``
+        once on every rank together so variable-length batches never trigger a mid-run compile stall."""
+        disable_variable_row_specialization()
+        if not self._scores_full_logits or not torch.cuda.is_available():
+            return
+        head = self.accelerator.unwrap_model(self.model).get_output_embeddings()
+        if head is None:
+            return
+        vocab = head.weight.shape[0]
+        dtype = torch.bfloat16 if self.args.bf16 else (torch.float16 if self.args.fp16 else head.weight.dtype)
+        device = self.accelerator.device
+        logits = torch.zeros((1, 17, vocab), device=device, dtype=dtype, requires_grad=True)
+        targets = torch.zeros((1, 16), device=device, dtype=torch.long)
+        selective_log_softmax(logits[:, :-1, :], targets).sum().backward()
 
     def _loss_logits_width(self) -> LogitsWidth | None:
         """One logit past the completion is kept for the next-token shift. ``None`` under PP, where the last stage's
@@ -357,7 +424,10 @@ class OfflineGRPOTrainer(
                 "denominator. Trainer.get_batch_samples computes it through the _get_num_items_in_batch override; "
                 "a transformers release that renames or bypasses that hook needs the override moved with it."
             )
-        return super().training_step(model, inputs, num_items_in_batch)
+        loss = super().training_step(model, inputs, num_items_in_batch)
+        if self._adaptive_gc is not None:
+            self._adaptive_gc.observe_peak()
+        return loss
 
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
         if return_outputs:
@@ -373,7 +443,9 @@ class OfflineGRPOTrainer(
         input_ids, attention_mask, logits_to_keep, vision_inputs = self._joined_rows(inputs)
         completion_mask = inputs["completion_attention_mask"]
         advantages = inputs["advantage"]  # [B], pre-computed at tokenization (no gather needed)
-        logps = self._get_per_token_logps(model, input_ids, attention_mask, logits_to_keep, vision_inputs)
+        ngram_prefetch = inputs.get(NGRAM_PREFETCH_KEY)
+        with active_ngram_prefetch(ngram_prefetch, input_ids, attention_mask):
+            logps = self._get_per_token_logps(model, input_ids, attention_mask, logits_to_keep, vision_inputs)
 
         ref_logps = None
         if self.beta != 0.0:
@@ -382,7 +454,11 @@ class OfflineGRPOTrainer(
                 if ref_logps is None:
                     raise RuntimeError("Offline GRPO needs the checkpointed run-start reference on every row")
             else:
-                with torch.no_grad(), self._reference_policy() as reference:
+                with (
+                    torch.no_grad(),
+                    self._reference_policy() as reference,
+                    active_ngram_prefetch(ngram_prefetch, input_ids, attention_mask),
+                ):
                     ref_logps = self._get_per_token_logps(
                         reference, input_ids, attention_mask, logits_to_keep, vision_inputs
                     )
@@ -450,8 +526,48 @@ class OfflineGRPOTrainer(
         attention_mask = torch.cat([batch["prompt_attention_mask"], batch["completion_attention_mask"]], dim=1)
         return input_ids, attention_mask, completion_ids.size(1), batch.get(VISION_INPUTS_KEY, {})
 
+    def _refresh_ngram_gatherer(self) -> None:
+        """Re-extract worker prefetch specs right before DataLoader creation so ``mask_eos_token_id`` matches any
+        post-init ``model.config.eos_token_id`` alignment performed by ``Trainer.train()``."""
+        if (
+            isinstance(self.data_collator, OfflineGRPODataCollatorWithPadding)
+            and self.data_collator.ngram_gatherer is not None
+        ):
+            model = self.accelerator.unwrap_model(self.model) if hasattr(self, "accelerator") else self.model
+            specs = extract_ngram_prefetch_specs(model)
+            if specs:
+                self.data_collator.ngram_gatherer = NGramWorkerGatherer(specs)
+
+    def get_train_dataloader(self):
+        self._refresh_ngram_gatherer()
+        return super().get_train_dataloader()
+
+    def _build_adaptive_gc(self) -> AdaptiveMicrobatchGC | None:
+        if self._pp_runner is not None or getattr(self.args, "torch_compile", False):
+            return None
+        gc_kwargs = self.args.gradient_checkpointing_kwargs or {}
+        if gc_kwargs.get("every_n_layers") is not None or gc_kwargs.get("offload", False):
+            return None
+        adaptive = AdaptiveMicrobatchGC(self.model, ep_group_size=self.parallelism_config.ep_group_size)
+        return adaptive if adaptive.active else None
+
     def _get_per_token_logps(self, model, input_ids, attention_mask, logits_to_keep, vision_inputs):
+        if self._adaptive_gc is not None and self.model.training and torch.is_grad_enabled():
+            self._adaptive_gc.prepare_microbatch(input_ids.numel(), global_step=self.state.global_step)
         if self._scores_full_logits:
+            if (
+                env_flag("HALO_QWEN4_COMPACT_SCORE")
+                and hasattr(model, "get_output_embeddings")
+                and not self.parallelism_config.is_cp_mode
+                and not vision_inputs
+                and model.training
+                and torch.is_grad_enabled()
+                and input_ids.size(0) > 1
+                and getattr(getattr(model, "config", None), "model_type", "") in ("qwen4_moe_text", "qwen4_exp_text")
+            ):
+                packed = compact_score(model, input_ids, attention_mask, logits_to_keep)
+                if packed is not None:
+                    return packed
             # +1 because the last logit (next-token pred) is excluded below.
             logits = model(
                 input_ids=input_ids,
@@ -526,9 +642,15 @@ class OfflineGRPOTrainer(
             return self._cp_score_reference_batch(batch)
         if self._pp_runner is not None:
             return self._pp_score_reference_batch(batch)
-        logps = self._get_per_token_logps(
-            self.ref_model if self.ref_model is not None else self.model, *self._joined_rows(batch)
-        )
+        input_ids, attention_mask, logits_to_keep, vision_inputs = self._joined_rows(batch)
+        with active_ngram_prefetch(batch.get(NGRAM_PREFETCH_KEY), input_ids, attention_mask):
+            logps = self._get_per_token_logps(
+                self.ref_model if self.ref_model is not None else self.model,
+                input_ids,
+                attention_mask,
+                logits_to_keep,
+                vision_inputs,
+            )
         return [
             values[valid.bool()].float().cpu()
             for values, valid in zip(logps, batch["completion_attention_mask"], strict=True)

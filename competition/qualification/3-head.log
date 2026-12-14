@@ -1,0 +1,22 @@
+{"step": 1, "loss": "0.04295", "grad_norm": "0.7913", "learning_rate": "0", "epoch": "0.001029", "parallelism/dp_size": 2, "parallelism/ep_size": 2, "num_unmasked_output_tokens_seen": 2531}
+{"step": 2, "loss": "0.08713", "grad_norm": "0.4839", "learning_rate": "5e-07", "epoch": "0.002058", "parallelism/dp_size": 2, "parallelism/ep_size": 2, "num_unmasked_output_tokens_seen": 5864}
+{"step": 3, "loss": "-0.3531", "grad_norm": "1.299", "learning_rate": "1e-06", "epoch": "0.003086", "parallelism/dp_size": 2, "parallelism/ep_size": 2, "num_unmasked_output_tokens_seen": 9352}
+{"step": 4, "loss": "0.02516", "grad_norm": "0.6692", "learning_rate": "1.5e-06", "epoch": "0.004115", "parallelism/dp_size": 2, "parallelism/ep_size": 2, "num_unmasked_output_tokens_seen": 12478}
+{"step": 5, "loss": "0.06366", "grad_norm": "1.02", "learning_rate": "2e-06", "epoch": "0.005144", "parallelism/dp_size": 2, "parallelism/ep_size": 2, "num_unmasked_output_tokens_seen": 14325}
+{"step": 6, "loss": "-0.001216", "grad_norm": "0.4579", "learning_rate": "2.5e-06", "epoch": "0.006173", "parallelism/dp_size": 2, "parallelism/ep_size": 2, "num_unmasked_output_tokens_seen": 16647}
+{"step": 7, "loss": "0.09961", "grad_norm": "0.4481", "learning_rate": "3e-06", "epoch": "0.007202", "parallelism/dp_size": 2, "parallelism/ep_size": 2, "num_unmasked_output_tokens_seen": 19555}
+{"step": 8, "loss": "-0.3616", "grad_norm": "1.14", "learning_rate": "3.5e-06", "epoch": "0.00823", "parallelism/dp_size": 2, "parallelism/ep_size": 2, "num_unmasked_output_tokens_seen": 22926}
+{"step": 9, "loss": "-0.265", "grad_norm": "0.8809", "learning_rate": "4e-06", "epoch": "0.009259", "parallelism/dp_size": 2, "parallelism/ep_size": 2, "num_unmasked_output_tokens_seen": 25678}
+{"step": 10, "loss": "-0.3017", "grad_norm": "0.7591", "learning_rate": "4.5e-06", "epoch": "0.01029", "parallelism/dp_size": 2, "parallelism/ep_size": 2, "num_unmasked_output_tokens_seen": 29630}
+{"step": 11, "loss": "0.1312", "grad_norm": "0.7579", "learning_rate": "5e-06", "epoch": "0.01132", "parallelism/dp_size": 2, "parallelism/ep_size": 2, "num_unmasked_output_tokens_seen": 32807}
+{"step": 12, "loss": "-0.3252", "grad_norm": "0.8754", "learning_rate": "4.878e-06", "epoch": "0.01235", "parallelism/dp_size": 2, "parallelism/ep_size": 2, "num_unmasked_output_tokens_seen": 35885}
+{"step": 13, "loss": "0.09558", "grad_norm": "0.81", "learning_rate": "4.523e-06", "epoch": "0.01337", "parallelism/dp_size": 2, "parallelism/ep_size": 2, "num_unmasked_output_tokens_seen": 38150}
+{"step": 14, "loss": "0.004811", "grad_norm": "0.7317", "learning_rate": "3.969e-06", "epoch": "0.0144", "parallelism/dp_size": 2, "parallelism/ep_size": 2, "num_unmasked_output_tokens_seen": 41135}
+{"step": 15, "loss": "-0.1085", "grad_norm": "0.5925", "learning_rate": "3.273e-06", "epoch": "0.01543", "parallelism/dp_size": 2, "parallelism/ep_size": 2, "num_unmasked_output_tokens_seen": 43358}
+{"step": 16, "loss": "0.1541", "grad_norm": "0.7262", "learning_rate": "2.5e-06", "epoch": "0.01646", "parallelism/dp_size": 2, "parallelism/ep_size": 2, "num_unmasked_output_tokens_seen": 45036}
+{"step": 17, "loss": "0.01416", "grad_norm": "0.8149", "learning_rate": "1.727e-06", "epoch": "0.01749", "parallelism/dp_size": 2, "parallelism/ep_size": 2, "num_unmasked_output_tokens_seen": 48958}
+{"step": 18, "loss": "-0.2555", "grad_norm": "0.6027", "learning_rate": "1.031e-06", "epoch": "0.01852", "parallelism/dp_size": 2, "parallelism/ep_size": 2, "num_unmasked_output_tokens_seen": 51507}
+{"step": 19, "loss": "-0.3442", "grad_norm": "0.7434", "learning_rate": "4.775e-07", "epoch": "0.01955", "parallelism/dp_size": 2, "parallelism/ep_size": 2, "num_unmasked_output_tokens_seen": 54490}
+{"step": 20, "loss": "-0.4113", "grad_norm": "0.767", "learning_rate": "1.224e-07", "epoch": "0.02058", "parallelism/dp_size": 2, "parallelism/ep_size": 2, "num_unmasked_output_tokens_seen": 58221}
+{"rank": 0, "hits": 20, "misses": 0, "rejected": 0, "sync_gathers": 0, "worker_mask_eos": 248046, "live_mask_eos": 248046}
+{"rank": 1, "hits": 20, "misses": 0, "rejected": 0, "sync_gathers": 0, "worker_mask_eos": 248046, "live_mask_eos": 248046}

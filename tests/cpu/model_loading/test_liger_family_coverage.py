@@ -214,6 +214,12 @@ def test_every_declared_class_exists(subtests):
                 )
 
 
+def _build_norm(cls: type, hidden_size: int, eps: float):
+    if "group_size" in inspect.signature(cls.__init__).parameters:
+        return cls(hidden_size, eps=eps)
+    return cls(hidden_size, eps)
+
+
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"])
 @pytest.mark.parametrize("spec", NATIVE_SPECS, ids=lambda s: s.model_types[0])
 def test_declared_norms_are_what_the_chosen_liger_variant_computes(spec, dtype):
@@ -224,7 +230,7 @@ def test_declared_norms_are_what_the_chosen_liger_variant_computes(spec, dtype):
     x = torch.randn(3, 5, 16, dtype=dtype)
     tolerance = 1e-6 if dtype == torch.float32 else 1e-2
     for name in spec.rms_norm:
-        norm = getattr(module, name)(16, 1e-5).to(dtype)
+        norm = _build_norm(getattr(module, name), 16, 1e-5).to(dtype)
         norm.weight.data.normal_()
         reference = _liger_rms_norm_reference(x, norm.weight, 1e-5, spec.rms_norm_offset, spec.rms_norm_casting_mode)
         assert torch.allclose(norm(x), reference, atol=tolerance), (

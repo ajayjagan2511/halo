@@ -36,6 +36,16 @@ def row_documents(
             f"Row documents take a 2-D [batch, sequence] = {(batch, length)} padding mask, got "
             f"{tuple(attention_mask.shape)}"
         )
+    if seq_idx is None:
+        if length == 0:
+            return ()
+        if attention_mask is None:
+            return tuple(RowDocument(row, 0, length, 0, length) for row in range(batch))
+        # The result consists of host integers. Copy the mask once and derive the spans on the host.
+        return tuple(
+            _unpadded_span(row, mask, length)
+            for row, mask in enumerate(attention_mask.to(device="cpu", dtype=torch.bool))
+        )
     boundaries = document_boundaries(seq_idx, batch, length, device)
     rows, starts = boundaries.nonzero(as_tuple=True)
     document = boundaries.flatten().cumsum(0) - 1
@@ -58,3 +68,16 @@ def row_documents(
         )
     spans = torch.stack([rows, starts, stops, first, first + count]).T.tolist()
     return tuple(RowDocument(*span) for span in spans)
+
+
+def _unpadded_span(row: int, mask: torch.Tensor, length: int) -> RowDocument:
+    keys = mask.nonzero().flatten()
+    if not keys.numel():
+        return RowDocument(row, 0, length, 0, 0)
+    first, stop = int(keys[0]), int(keys[-1]) + 1
+    if stop - first != keys.numel():
+        raise ValueError(
+            "Row documents need each document's unpadded tokens to be contiguous (left or right padding); the padding "
+            "mask interleaves padding inside a document."
+        )
+    return RowDocument(row, 0, length, first, stop)

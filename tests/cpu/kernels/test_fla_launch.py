@@ -10,6 +10,7 @@ import torch
 import triton
 import triton.language as tl
 from fla.modules import l2norm as fla_l2norm
+from fla.ops.utils import cache as fla_cache
 from triton.runtime.autotuner import Autotuner
 
 from halo.kernels import fla_launch
@@ -144,7 +145,8 @@ def l2norm_launches(monkeypatch):
         launches.append(("bwd", x.shape[-1], x.dtype))
 
     monkeypatch.setattr(fla_launch, "fla_l2norm", types.SimpleNamespace(l2norm_fwd=forward, l2norm_bwd=backward))
-    monkeypatch.setattr(torch, "randn", lambda *shape, device, dtype: torch.zeros(shape, dtype=dtype))
+    zeros = torch.zeros
+    monkeypatch.setattr(torch, "zeros", lambda *shape, device, dtype: zeros(shape, dtype=dtype))
     return launches
 
 
@@ -183,6 +185,99 @@ def test_finalizing_warms_the_norm_of_the_models_own_layers(monkeypatch):
     model = torch.nn.Linear(2, 2)
     finalize_loaded_model(model)
     assert warmed == [model]
+
+
+@pytest.mark.parametrize("mode", list(fla_cache.FlaCacheMode))
+def test_autotuner_misses_skip_fla_only_with_external_config_lookup_disabled(monkeypatch, mode):
+    def triton_run(self, *args, **kwargs):
+        return ("triton", self, args, kwargs)
+
+    def fla_run(self, *args, **kwargs):
+        return ("fla", self, args, kwargs)
+
+    monkeypatch.setattr(Autotuner, "run", triton_run)
+    monkeypatch.setattr(fla_cache.CachedAutotuner, "run", fla_run)
+    monkeypatch.setattr(fla_cache, "FLA_CACHE_MODE", mode)
+
+    fla_launch.fast_path_fla_autotuner()
+    installed_run = fla_cache.CachedAutotuner.run
+    fla_launch.fast_path_fla_autotuner()
+    assert fla_cache.CachedAutotuner.run is installed_run
+
+    tuner = object.__new__(fla_cache.CachedAutotuner)
+    tuner.configs = [object(), object()]
+    tuner.keys = ["width"]
+    tuner.arg_names = ["x", "width"]
+    tuner.cache = {}
+    expected = "triton" if mode is fla_cache.FlaCacheMode.DISABLED else "fla"
+    assert tuner.run("input", width=128) == (expected, tuner, ("input",), {"width": 128})
+
+
+def test_fast_path_fla_autotuner_patches_cached_autotuner_modes_dtypes_and_hooks(monkeypatch):
+    """``fast_path_fla_autotuner`` patches ``CachedAutotuner.run``, distinguishes tensor dtypes in keys, runs
+    ``config.pre_hook``, and preserves ``FALLBACK`` / ``DISABLED`` / ``ALWAYS`` cache modes."""
+    fla_launch.fast_path_fla_autotuner()
+    assert getattr(fla_cache.CachedAutotuner.run, "_halo_fast_run", False) is True
+
+    class _Cfg:
+        def __init__(self, tag: str, hook=None):
+            self.tag = tag
+            self.pre_hook = hook
+
+        def all_kwargs(self):
+            return {"tag": self.tag}
+
+    class _Fn:
+        def __init__(self):
+            self.calls = []
+
+        def run(self, *args, **kwargs):
+            self.calls.append((args, kwargs))
+            return kwargs["tag"]
+
+    hook_calls = []
+    cfg_bf16 = _Cfg("bf16_cfg", hook=hook_calls.append)
+    cfg_fp32 = _Cfg("fp32_cfg")
+    fn = _Fn()
+    tuner = object.__new__(fla_cache.CachedAutotuner)
+    tuner.fn = fn
+    tuner.arg_names = ["x", "H"]
+    tuner.keys = ["H"]
+    tuner.configs = [cfg_bf16, cfg_fp32]
+    tuner.cache = {
+        (8, str(torch.bfloat16)): cfg_bf16,
+        (8, str(torch.float32)): cfg_fp32,
+    }
+    tuner.best_config = None
+
+    x_bf16 = torch.zeros(2, dtype=torch.bfloat16)
+    x_fp32 = torch.zeros(2, dtype=torch.float32)
+
+    # 1. Default enabled cache mode: cache hit selects dtype-specific config and runs config.pre_hook.
+    enabled_mode = next(
+        m for m in fla_cache.FlaCacheMode if m not in (fla_cache.FlaCacheMode.DISABLED, fla_cache.FlaCacheMode.ALWAYS)
+    )
+    monkeypatch.setattr(fla_cache, "FLA_CACHE_MODE", enabled_mode)
+    assert tuner.run(x_bf16, 8) == "bf16_cfg"
+    assert tuner.best_config is cfg_bf16 and len(hook_calls) == 1
+    assert tuner.run(x_fp32, 8) == "fp32_cfg"
+    assert tuner.best_config is cfg_fp32
+
+    # 2. DISABLED mode: cache hit still takes the fast path without consulting FLA's disk cache;
+    #    single-config tuner also runs directly without disk cache.
+    monkeypatch.setattr(fla_cache, "FLA_CACHE_MODE", fla_cache.FlaCacheMode.DISABLED)
+    assert tuner.run(x_bf16, 8) == "bf16_cfg"
+    assert len(hook_calls) == 2
+
+    tuner_single = object.__new__(fla_cache.CachedAutotuner)
+    tuner_single.fn = fn
+    tuner_single.arg_names = ["x", "H"]
+    tuner_single.keys = ["H"]
+    tuner_single.configs = [cfg_fp32]
+    tuner_single.cache = {}
+    tuner_single.best_config = None
+    assert tuner_single.run(x_fp32, 8) == "fp32_cfg"
+    assert tuner_single.best_config is cfg_fp32
 
 
 if __name__ == "__main__":

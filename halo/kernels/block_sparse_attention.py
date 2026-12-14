@@ -24,7 +24,7 @@ SUPPORTED_DTYPES = (torch.bfloat16, torch.float16)
 # The row count and the top-k width change per call; specialized, each divisibility class of them would compile a binary.
 # Strides and pointers stay specialized: ``_kernel_layout`` hands every launch the same 16-aligned layout, which also
 # lets the loads vectorize.
-_RUNTIME_ARGUMENTS = ["n_tokens", "block_topk"]
+_RUNTIME_ARGUMENTS = ["n_tokens", "block_topk", "consecutive_blocks"]
 
 
 class LaunchConfig(NamedTuple):
@@ -115,6 +115,7 @@ def _tile_keys(
     BLOCKS,
     row,
     block_topk,
+    consecutive_blocks,
     first,
     complete,
     selected,
@@ -125,11 +126,14 @@ def _tile_keys(
     RATIO: tl.constexpr,
     SLOTS: tl.constexpr,
 ):
-    """Key positions of key tile ``tile`` and which are real. Tile ``tiles`` is the tail; its slots are all unselected,
-    so the block load is masked there."""
+    """Key positions and their validity. Tile ``tiles`` is the tail. Its slots are unselected, so the indexed path's
+    load is masked there."""
     slot = tile * SLOTS + keys // RATIO
     in_selected = slot < selected
-    block = tl.load(BLOCKS + row * block_topk + slot, mask=in_selected, other=0).to(tl.int64)
+    if consecutive_blocks != 0:
+        block = slot.to(tl.int64)
+    else:
+        block = tl.load(BLOCKS + row * block_topk + slot, mask=in_selected, other=0).to(tl.int64)
     is_tail = tile == tiles
     position = tl.where(is_tail, first + complete * RATIO + keys, first + block * RATIO + keys % RATIO)
     return position, tl.where(is_tail, keys < tail, in_selected)
@@ -146,6 +150,7 @@ def _forward_kernel(
     SPANS,
     n_tokens,
     block_topk,
+    consecutive_blocks,
     scale,
     qs0,
     qs1,
@@ -175,16 +180,31 @@ def _forward_kernel(
     lane = tl.arange(0, D)
     keys = tl.arange(0, BN)
     in_group = group < GROUPS
+    tile_count = tiles + (tail > 0).to(tl.int64)
+    load_group = in_group & (tile_count > 0)
     head = kv_head * GROUPS + group
     query = tl.load(
-        Q + batch * qs0 + head[:, None] * qs1 + token * qs2 + lane[None, :], mask=in_group[:, None], other=0.0
+        Q + batch * qs0 + head[:, None] * qs1 + token * qs2 + lane[None, :], mask=load_group[:, None], other=0.0
     )
     accumulator = tl.zeros((G_PAD, D), tl.float32)
     running_max = tl.full((G_PAD,), _NO_SOFTMAX, tl.float32)
     running_sum = tl.zeros((G_PAD,), tl.float32)
-    for tile in range(0, tiles + 1):
+    # Fully masked queries need no dot products. Aligned live queries also have no tail tile.
+    for tile in range(0, tile_count):
         position, valid = _tile_keys(
-            BLOCKS, row, block_topk, first, complete, selected, tiles, tail, tile, keys, RATIO, SLOTS
+            BLOCKS,
+            row,
+            block_topk,
+            consecutive_blocks,
+            first,
+            complete,
+            selected,
+            tiles,
+            tail,
+            tile,
+            keys,
+            RATIO,
+            SLOTS,
         )
         key = tl.load(
             K + batch * ks0 + kv_head * ks1 + position[None, :] * ks2 + lane[:, None], mask=valid[None, :], other=0.0
@@ -229,6 +249,7 @@ def _backward_kernel(
     SPANS,
     n_tokens,
     block_topk,
+    consecutive_blocks,
     scale,
     qs0,
     qs1,
@@ -261,24 +282,38 @@ def _backward_kernel(
     lane = tl.arange(0, D)
     keys = tl.arange(0, BN)
     in_group = group < GROUPS
+    tile_count = tiles + (tail > 0).to(tl.int64)
+    load_group = in_group & (tile_count > 0)
     head = kv_head * GROUPS + group
     heads = tl.num_programs(1) * GROUPS
     query = tl.load(
-        Q + batch * qs0 + head[:, None] * qs1 + token * qs2 + lane[None, :], mask=in_group[:, None], other=0.0
+        Q + batch * qs0 + head[:, None] * qs1 + token * qs2 + lane[None, :], mask=load_group[:, None], other=0.0
     )
     grad_output = tl.load(
-        DO + batch * ds0 + head[:, None] * ds1 + token * ds2 + lane[None, :], mask=in_group[:, None], other=0.0
+        DO + batch * ds0 + head[:, None] * ds1 + token * ds2 + lane[None, :], mask=load_group[:, None], other=0.0
     )
     output = tl.load(
-        O + batch * os0 + head[:, None] * os1 + token * os2 + lane[None, :], mask=in_group[:, None], other=0.0
+        O + batch * os0 + head[:, None] * os1 + token * os2 + lane[None, :], mask=load_group[:, None], other=0.0
     )
     delta = tl.sum(output.to(tl.float32) * grad_output.to(tl.float32), 1)
-    lse = tl.load(LSE + (batch * heads + head) * n_tokens + token, mask=in_group, other=-_NO_SOFTMAX)
+    lse = tl.load(LSE + (batch * heads + head) * n_tokens + token, mask=load_group, other=-_NO_SOFTMAX)
     grad_query = tl.zeros((G_PAD, D), tl.float32)
     kv_base = ((batch * tl.num_programs(1) + kv_head) * n_tokens) * D
-    for tile in range(0, tiles + 1):
+    for tile in range(0, tile_count):
         position, valid = _tile_keys(
-            BLOCKS, row, block_topk, first, complete, selected, tiles, tail, tile, keys, RATIO, SLOTS
+            BLOCKS,
+            row,
+            block_topk,
+            consecutive_blocks,
+            first,
+            complete,
+            selected,
+            tiles,
+            tail,
+            tile,
+            keys,
+            RATIO,
+            SLOTS,
         )
         key = tl.load(
             K + batch * ks0 + kv_head * ks1 + position[None, :] * ks2 + lane[:, None], mask=valid[None, :], other=0.0
@@ -304,7 +339,12 @@ def _backward_kernel(
 
 
 def _require_inputs(
-    query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, blocks: torch.Tensor, spans: torch.Tensor, ratio: int
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    blocks: torch.Tensor | None,
+    spans: torch.Tensor,
+    ratio: int,
 ) -> None:
     batch, heads, tokens, dim = query.shape
     if key.shape != value.shape or key.ndim != 4 or key.shape[0] != batch or key.shape[2:] != (tokens, dim):
@@ -316,10 +356,12 @@ def _require_inputs(
         raise ValueError(
             f"block_sparse_attention takes one dtype for Q/K/V, got {query.dtype}, {key.dtype}, {value.dtype}"
         )
-    if blocks.ndim != 3 or blocks.shape[:2] != (batch, tokens) or spans.shape != (batch, tokens, 2):
+    if spans.shape != (batch, tokens, 2) or (
+        blocks is not None and (blocks.ndim != 3 or blocks.shape[:2] != (batch, tokens))
+    ):
         raise ValueError(
             f"block_sparse_attention takes blocks [batch, tokens, block_topk] and spans [batch, tokens, 2] for "
-            f"{(batch, tokens)} rows, got {tuple(blocks.shape)} and {tuple(spans.shape)}"
+            f"{(batch, tokens)} rows, got {None if blocks is None else tuple(blocks.shape)} and {tuple(spans.shape)}"
         )
     reason = block_sparse_unsupported(query.dtype, query.device, dim, heads, key.shape[1], ratio)
     if reason is not None:
@@ -354,12 +396,15 @@ def _note_variant(variant: tuple) -> None:
 
 class _BlockSparseAttention(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, query, key, value, blocks, spans, ratio, scale):
+    def forward(ctx, query, key, value, blocks, spans, ratio, scale, consecutive_blocks):
         batch, heads, tokens, dim = query.shape
         kv_heads = key.shape[1]
         groups = heads // kv_heads
         query, key, value = (_kernel_layout(t) for t in (query, key, value))
-        blocks, spans = blocks.contiguous(), spans.contiguous()
+        spans = spans.contiguous()
+        block_topk = tokens // ratio if blocks is None else blocks.shape[-1]
+        # The consecutive path does not read its block pointer. Reuse spans to keep the warmed int32 signature.
+        blocks = spans if blocks is None else blocks.contiguous()
         # [batch, tokens, heads, dim] storage, as the layer's output reshape reads it.
         output = torch.empty(batch, tokens, heads, dim, dtype=query.dtype, device=query.device).transpose(1, 2)
         lse = torch.empty(batch, heads, tokens, dtype=torch.float32, device=query.device)
@@ -367,13 +412,13 @@ class _BlockSparseAttention(torch.autograd.Function):
         _note_variant(variant_key(query.dtype, query.device, dim, groups, ratio, blocks.dtype))
         if tokens:
             _forward_kernel[(tokens, kv_heads, batch)](
-                query, key, value, output, lse, blocks, spans, tokens, blocks.shape[-1], scale,
+                query, key, value, output, lse, blocks, spans, tokens, block_topk, consecutive_blocks, scale,
                 *query.stride()[:3], *key.stride()[:3], *value.stride()[:3], *output.stride()[:3],
                 GROUPS=groups, G_PAD=group_tile(groups), D=dim, RATIO=ratio, BN=config.keys,
                 num_warps=config.warps, num_stages=config.stages,
             )  # fmt: skip
         ctx.save_for_backward(query, key, value, output, lse, blocks, spans)
-        ctx.ratio, ctx.scale = ratio, scale
+        ctx.ratio, ctx.scale, ctx.consecutive_blocks, ctx.block_topk = ratio, scale, consecutive_blocks, block_topk
         return output
 
     @staticmethod
@@ -391,32 +436,38 @@ class _BlockSparseAttention(torch.autograd.Function):
         if tokens:
             _backward_kernel[(tokens, kv_heads, batch)](
                 query, key, value, output, lse, grad_output, grad_query, grad_key, grad_value, blocks, spans,
-                tokens, blocks.shape[-1], ctx.scale,
+                tokens, ctx.block_topk, ctx.consecutive_blocks, ctx.scale,
                 *query.stride()[:3], *key.stride()[:3], *value.stride()[:3], *output.stride()[:3],
                 *grad_output.stride()[:3],
                 GROUPS=groups, G_PAD=group_tile(groups), D=dim, RATIO=ctx.ratio, BN=config.keys,
                 num_warps=config.warps, num_stages=config.stages,
             )  # fmt: skip
-        return grad_query, grad_key.to(key.dtype), grad_value.to(value.dtype), None, None, None, None
+        return grad_query, grad_key.to(key.dtype), grad_value.to(value.dtype), None, None, None, None, None
 
 
 def block_sparse_attention(
     query: torch.Tensor,
     key: torch.Tensor,
     value: torch.Tensor,
-    blocks: torch.Tensor,
+    blocks: torch.Tensor | None,
     spans: torch.Tensor,
     ratio: int,
     scale: float,
+    *,
+    consecutive_blocks: bool = False,
 ) -> torch.Tensor:
     """``[batch, heads, tokens, dim]`` output for ``query`` of that shape and ``key``/``value`` of ``[batch, kv_heads,
     tokens, dim]``. Query ``t`` attends the blocks ``blocks[b, t, :min(visible // ratio, block_topk)]`` (each ``ratio``
     keys counted from the document start ``first``) and the keys after its last complete block, ``spans[b, t] =
     (first, visible)`` being its document's first key and how many keys it sees. A query with ``visible == 0`` reads
     zeros. Raises ``ValueError`` where :func:`block_sparse_unsupported` gives a reason. dK and dV are not
-    deterministic."""
+    deterministic. Set ``consecutive_blocks`` only when every query's live block IDs are the consecutive prefix
+    starting at zero. The kernel then derives those IDs without reading the index tensor. Passing ``blocks=None``
+    selects every visible block and its tail, also without allocating an index tensor."""
     _require_inputs(query, key, value, blocks, spans, ratio)
-    return _BlockSparseAttention.apply(query, key, value, blocks, spans, ratio, scale)
+    return _BlockSparseAttention.apply(
+        query, key, value, blocks, spans, ratio, scale, int(consecutive_blocks or blocks is None)
+    )
 
 
 def warm_block_sparse_kernels(

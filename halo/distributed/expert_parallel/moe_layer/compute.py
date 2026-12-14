@@ -17,7 +17,13 @@ from halo.kernels.lowp.deepgemm import warm_fp8_wgrad
 from halo.kernels.lowp.frozen_bank import FrozenExpertBank
 from halo.kernels.lowp.spec import LowpSpec
 from halo.kernels.moe_permute import MoEGatherPermute, MoEWeightedUnpermute, warm_permute_kernels
-from halo.kernels.moe_route_sort import RECEIVE_COUNTS_DISAGREE, sort_routing_by_expert, warm_route_sort_kernels
+from halo.kernels.moe_route_sort import (
+    RECEIVE_COUNTS_DISAGREE,
+    replay_sorted_weights,
+    sort_routing_by_expert,
+    warm_route_sort_kernels,
+)
+from halo.models.gradient_checkpointing import active_recompute_scope
 from halo.models.moe.expert_layout import ExpertLayoutKind
 from halo.runtime.ranks import is_global_main_process
 
@@ -251,9 +257,13 @@ class EPExpertComputeMixin:
         with torch.amp.autocast("cuda", dtype=output_dtype):
             expert_out = self._grouped_expert_ffn(sorted_tokens, offs, sorted_expert_ids, output_dtype)
 
-        return MoEWeightedUnpermute.apply(
-            expert_out.to(output_dtype).contiguous(), sorted_weights.to(output_dtype), sorted_token_idx, inv_map
-        )
+        if expert_out.dtype != output_dtype:
+            expert_out = expert_out.to(output_dtype)
+        if not expert_out.is_contiguous():
+            expert_out = expert_out.contiguous()
+        if sorted_weights.dtype != output_dtype:
+            sorted_weights = sorted_weights.to(output_dtype)
+        return MoEWeightedUnpermute.apply(expert_out, sorted_weights, sorted_token_idx, inv_map)
 
     def _grouped_expert_ffn(
         self,
@@ -286,9 +296,14 @@ class EPExpertComputeMixin:
         assignments; DeepEP's -1 padding is dropped (it would misalign the groups). At ``ep_size > 1`` the host-side
         counts size the sort, so it reads nothing back from the device."""
         counts = self._require_recv_counts(recv_counts) if self.ep_size > 1 else None
-        sorted_token_idx, sorted_weights, sorted_expert_ids, offs, inv_map = sort_routing_by_expert(
-            experts, weights, self.experts_per_rank, counts
-        )
+        scope = active_recompute_scope() if self.ep_size > 1 and experts.is_cuda else None
+        slot = scope.slot(self, "route_sort") if scope is not None else None
+        if scope is not None and scope.is_recompute and slot:
+            sorted_token_idx, sorted_weights, sorted_expert_ids, offs, inv_map = replay_sorted_weights(weights, slot)
+        else:
+            sorted_token_idx, sorted_weights, sorted_expert_ids, offs, inv_map = sort_routing_by_expert(
+                experts, weights, self.experts_per_rank, counts, replay_cache=slot
+            )
         # Atomic-free in both directions: the bf16 ``index_add_`` of the default gather backward and the
         # scatter-back is a CAS-loop atomic, ~1.5 ms per call on the gpt-oss-20b ep8 shape.
         sorted_tokens = MoEGatherPermute.apply(tokens, sorted_token_idx, inv_map)
@@ -311,7 +326,10 @@ class EPExpertComputeMixin:
         self, x: torch.Tensor, weight_attr: str, offs: torch.Tensor, out_dtype: torch.dtype
     ) -> torch.Tensor:
         """``x @ W[weight_attr]`` over the base weight alone; a layer whose base is no parameter overrides it."""
-        return self._grouped_mm(x, getattr(self, weight_attr).to(out_dtype), offs=offs)
+        weight = getattr(self, weight_attr)
+        if weight.dtype != out_dtype:
+            weight = weight.to(out_dtype)
+        return self._grouped_mm(x, weight, offs=offs)
 
     def _grouped_mm(
         self,

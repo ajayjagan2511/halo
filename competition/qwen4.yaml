@@ -1,0 +1,36 @@
+model_name_or_path: Qwen/Qwen4-35B-A3B
+text_only_model: true
+tokenizer_subfolder: tokenizer-compat
+attn_implementation: sdpa
+moe_balancing: none
+expert_parallel_size: 2
+fp32_router: true
+test_size: 0.05
+loss_type: dapo
+initial_min_log_prob: -0.5
+per_device_eval_batch_size: 1
+num_train_epochs: 1.0
+gradient_checkpointing: true
+gradient_checkpointing_kwargs:
+  use_reentrant: true
+learning_rate: 5.0e-06
+weight_decay: 0.01
+lr_scheduler_type: cosine
+warmup_steps: 10
+max_prompt_length: 512
+max_completion_length: 6144
+logging_steps: 1
+logging_first_step: true
+dataloader_num_workers: 2
+remove_unused_columns: false
+dataloader_drop_last: true
+use_peft: false
+per_device_train_batch_size: 4
+gradient_accumulation_steps: 1
+max_steps: 20
+save_strategy: 'no'
+eval_strategy: 'no'
+report_to: none
+model_revision: c93e56b88723044caa5fb44d752795e41f7a0cc8
+seed: 42
+data_seed: 42

@@ -156,6 +156,26 @@ def read_run_counts(path: str) -> dict:
     return record
 
 
+def _static_router_width(module: torch.nn.Module) -> int | None:
+    """Expert logit width statically known from a router module's linear projection, or ``None`` if dynamic."""
+    if isinstance(module, torch.nn.Linear):
+        return int(module.out_features)
+    gate = getattr(module, "gate", None)
+    if isinstance(gate, torch.nn.Linear):
+        return int(gate.out_features)
+    return None
+
+
+def _static_router_layout(routers) -> tuple[int, int] | None:
+    """``(num_layers, max_experts)`` when every declared router exposes a static projection width, else ``None``."""
+    if not routers:
+        return None
+    widths = [_static_router_width(router.module) for router in routers]
+    if any(width is None or width <= 0 for width in widths):
+        return None
+    return len(routers), max(widths)
+
+
 class MoELoadMetricsBase(TrainerCallback):
     """Base for callbacks deriving ``moe/*`` from per-expert load counters; a summary waits in ``_pending`` until the
     next ``on_log``. ``reduce_group`` (``None`` = world) narrows to the stage under PP, where a world reduce would
@@ -179,6 +199,10 @@ class MoELoadMetricsBase(TrainerCallback):
         self._resumed: dict | None = None
         # Each counted layer's calls per forward where a looped model calls one more than once, else None.
         self._layer_passes: list[int] | None = None
+        # Cached world-agreed (num_layers, max_e) shape, populated only when all ranks share a complete static router
+        # layout established at on_train_begin (never frozen from dynamic/partial step outputs).
+        self._static_layout: tuple[int, int] | None = None
+        self._cached_shape: tuple[int, int] | None = None
 
     def _record_layer_passes(self, model, modules) -> None:
         """A looped layer's router runs once per pass and its counts add every pass, so the record names the passes
@@ -318,10 +342,13 @@ class MoEMetricsCallback(MoELoadMetricsBase):
             set_config_field_run_scoped(cfg, "output_router_logits", True)
 
         self._model_type = getattr(cfg, "model_type", type(cfg).__name__)
+        self._static_layout = None
+        self._cached_shape = None
         # A second train() on the same callback would stack another hook per router and double every count.
         self._remove_hooks()
         routers = declared_routers(model)
         if routers:
+            self._static_layout = _static_router_layout(routers)
             self._counters = [None] * len(routers)
             self._record_layer_passes(model, [router.module for router in routers])
             self._hook_handles = [
@@ -348,12 +375,31 @@ class MoEMetricsCallback(MoELoadMetricsBase):
             return
 
         # Rank-uniform: a rank whose hook captured nothing still joins with the same shape or its peers hang, and on
-        # its CUDA device since NCCL rejects CPU tensors.
+        # its CUDA device since NCCL rejects CPU tensors. Cache (num_layers, max_e) only when every rank established a
+        # complete static router layout at on_train_begin; dynamic or partial outputs keep per-step rank_max agreement.
         active = [c for c in counters if c is not None]
         device = active[0].device if active else current_device()
-        num_layers, max_e = rank_max(
-            [len(counters), max((c.shape[0] for c in active), default=0)], group=self.reduce_group
-        )
+        if self._cached_shape is not None:
+            num_layers, max_e = self._cached_shape
+        else:
+            local_layers = len(counters)
+            local_max_e = max((c.shape[0] for c in active), default=0)
+            if self._static_layout is not None:
+                # Always include the complete static layout bounds (even when locally idle) so an idle rank never
+                # under-reports its width, while has_active separates the all-idle empty-capture case.
+                local_layers = max(local_layers, self._static_layout[0])
+                local_max_e = max(local_max_e, self._static_layout[1])
+                is_dynamic = 0
+            else:
+                is_dynamic = 1
+            has_active = 1 if active else 0
+            num_layers, max_e, any_dynamic, any_active = rank_max(
+                [local_layers, local_max_e, is_dynamic, has_active], group=self.reduce_group
+            )
+            if any_active == 0:
+                num_layers, max_e = 0, 0
+            elif any_dynamic == 0 and num_layers > 0 and max_e > 0:
+                self._cached_shape = (num_layers, max_e)
 
         if num_layers == 0 or max_e == 0:
             # Where wiring was declined the reason was logged at train begin, so this warning would misname the cause.
@@ -369,10 +415,13 @@ class MoEMetricsCallback(MoELoadMetricsBase):
                     )
             return
 
-        stacked = torch.zeros(num_layers, max_e, device=device, dtype=torch.float32)
-        for i, c in enumerate(counters):
-            if c is not None:
-                stacked[i, : c.shape[0]] = c
+        if len(active) == num_layers and all(c.shape[0] == max_e for c in active):
+            stacked = torch.stack(active).to(dtype=torch.float32)
+        else:
+            stacked = torch.zeros(num_layers, max_e, device=device, dtype=torch.float32)
+            for i, c in enumerate(counters):
+                if c is not None:
+                    stacked[i, : c.shape[0]] = c
 
         if get_global_world_size() > 1:
             dist.all_reduce(stacked, op=dist.ReduceOp.SUM, group=self.reduce_group)

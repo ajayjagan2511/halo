@@ -3,6 +3,7 @@
 its row and attends under a dense ``[B, 1, T, T]`` selection mask."""
 
 import functools
+from contextlib import ExitStack
 
 import pytest
 import torch
@@ -14,11 +15,13 @@ from transformers.masking_utils import create_compression_mask
 from halo.models.families.qwen4_exp import sparse_attention
 from halo.models.families.qwen4_exp.sparse_attention import (
     QUERY_TILE,
+    build_full_qsa_selection,
     qsa_attention_forward,
     select_qsa_keys,
     tiled_qsa_attention,
 )
 from halo.models.gradient_checkpointing import active_recompute_scope, scoped_checkpoint_func
+from halo.models.row_documents import RowDocument
 from tests.common.qwen4_exp import QSA_LAYER_IDX, LargestTensor, selection_keys, tiny_qwen4_exp_text_config
 from tests.common.qwen4_exp_qsa import ROWS, Rows, build_inputs, transformers_attention, transformers_keys
 
@@ -26,6 +29,62 @@ SEED = 1234
 TOLERANCE = 1e-6
 # Wide enough that the tiled path's largest tensor (a projection of the row) stays well under T x T.
 ALLOCATION_ROW = 2048
+
+
+def test_full_selection_keeps_only_spans_in_a_padded_batch():
+    documents = (
+        RowDocument(0, 0, 6, 2, 6),
+        RowDocument(1, 0, 6, 0, 4),
+        RowDocument(2, 0, 6, 0, 0),
+    )
+    selection = build_full_qsa_selection(documents, (3, 6), 2, 8, torch.device("cpu"))
+    assert selection is not None
+    assert selection.spans.tolist() == [
+        [[2, 0], [2, 0], [2, 1], [2, 2], [2, 3], [2, 4]],
+        [[0, 1], [0, 2], [0, 3], [0, 4], [0, 0], [0, 0]],
+        [[0, 0]] * 6,
+    ]
+    assert selection.full_block_budget == 4
+    assert selection.blocks is None
+    assert build_full_qsa_selection(documents, (3, 6), 2, 2, torch.device("cpu")) is None
+
+
+@pytest.mark.parametrize("hooked_norm", [None, "q_layernorm", "k_layernorm"])
+def test_full_selection_runs_only_observable_indexer_forwards(attention, config, monkeypatch, hooked_norm):
+    indexer = attention.indexer
+    inputs = build_inputs(config, Rows(((8,), (8,))))
+    batch, length = inputs.hidden.shape[:2]
+    documents = tuple(RowDocument(row, 0, length, 0, length) for row in range(batch))
+    full = build_full_qsa_selection(
+        documents, (batch, length), indexer.compress_ratio, indexer.token_budget, inputs.hidden.device
+    )
+    assert full is not None
+    expected = transformers_keys(attention, inputs)
+    calls = []
+
+    norm_type = type(indexer.q_layernorm)
+    norm_forward = norm_type.forward
+
+    def counted_norm(module, *args):
+        calls.append("q_layernorm" if module is indexer.q_layernorm else "k_layernorm")
+        return norm_forward(module, *args)
+
+    monkeypatch.setattr(norm_type, "forward", counted_norm)
+    with ExitStack() as hooks:
+        hooks.enter_context(indexer.index_qk_proj.register_forward_pre_hook(lambda *_: calls.append("projection")))
+        if hooked_norm is not None:
+            hooks.enter_context(getattr(indexer, hooked_norm).register_forward_pre_hook(lambda *_: None))
+        selected = select_qsa_keys(
+            indexer, inputs.hidden, inputs.position_embeddings, documents=documents, full_selection=full
+        )
+    expected_calls = ["projection"]
+    if hooked_norm is not None:
+        expected_calls.extend([hooked_norm] * (batch if hooked_norm == "k_layernorm" else 1))
+    assert calls == expected_calls
+    actual = torch.zeros_like(expected)
+    for row, lo, hi, columns, mask in sparse_attention._tiles(selected, inputs.hidden.device):
+        actual[row, lo:hi, columns] = mask
+    _assert_same_keys(expected, actual)
 
 
 @pytest.fixture(scope="module")
@@ -60,6 +119,26 @@ def test_selection_matches_transformers_per_query(attention, config, rows):
     block_topk = attention.indexer.token_budget // attention.indexer.compress_ratio
     assert (selection.blocks >= 0).sum(-1).max() == block_topk, "no query crossed the budget"
     _assert_same_keys(transformers_keys(attention, inputs), selection_keys(selection, batch, length))
+
+
+@pytest.mark.parametrize(
+    "rows",
+    [Rows(((2, 8, 11),)), Rows(((12,), (12,)), padding=(-1, 2))],
+    ids=["short-packed", "short-padded"],
+)
+def test_documents_inside_budget_take_all_visible_blocks_without_tiles(attention, config, rows, monkeypatch):
+    inputs = build_inputs(config, rows)
+    batch, length = inputs.hidden.shape[:2]
+    expected = transformers_keys(attention, inputs)
+
+    def unexpected_tile(*_args):
+        pytest.fail("QSA tiled a document whose keys all fit in the selection budget")
+
+    monkeypatch.setattr(sparse_attention, "_select_tile", unexpected_tile)
+    selection = select_qsa_keys(
+        attention.indexer, inputs.hidden, inputs.position_embeddings, inputs.seq_idx, inputs.padding_mask
+    )
+    _assert_same_keys(expected, selection_keys(selection, batch, length))
 
 
 @pytest.mark.parametrize("rows", ROWS.values(), ids=ROWS.keys())

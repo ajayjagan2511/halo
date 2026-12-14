@@ -83,8 +83,11 @@ def test_the_taken_over_roles_are_declared_where_upstreams_variant_is_wrong():
     assert by_type["gemma4_text"].rms_norm_kernel == "native"
     assert by_type["gemma4_text"].glu_mlp == ("Gemma4TextMLP",)
     assert "gemma4_text" in dispatch._TOOLKIT_GLU_SURVIVES_EP
-    for model_type in ("qwen3_5_moe", "qwen3_next"):
-        assert by_type[model_type].upstream_off == ("swiglu",)
+    assert by_type["qwen3_5_moe"].upstream_off == ("swiglu", "rms_norm")
+    assert by_type["qwen3_5_moe"].rms_norm == ("Qwen3_5MoeRMSNorm",)
+    assert by_type["qwen3_5_moe"].rms_norm_kernel == "native"
+    assert by_type["qwen3_5_moe"].rms_norm_offset == 1.0
+    assert by_type["qwen3_next"].upstream_off == ("swiglu",)
 
 
 def test_a_withheld_flag_needs_the_role_it_stands_for():

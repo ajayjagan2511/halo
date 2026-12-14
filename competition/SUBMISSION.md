@@ -1,45 +1,37 @@
-# Submission
-
-<!-- One page at most. This file says in words what submission.yaml says in fields, so keep the two in step:
-update this file in the same commit as the manifest, and state no number here that the manifest does not hold. -->
+# Qwen4 offline GRPO on two B200s
 
 ## Track
 
-- Track: <!-- for example opt-gemma or ft-gpt-oss -->
-- Model: <!-- its Hub ID, for example openai/gpt-oss-20b: the same value as extra.model in submission.yaml -->
-- Category (optimization tracks): <!-- data-processing | tokenization | sft-step-time | async-rl | weight-sync | other -->
-- Reference row (optimization tracks): <!-- the row ID, the same value as extra.reference_row in submission.yaml -->
-- Best-use tracks: <!-- modal, baseten, nebius, openrouter, firecrawl, lovable, white-circle, or none -->
-- Team lead: <!-- @github-handle -->
-- Branch of the public fork that holds the final code: <!-- for example work -->
+- Track: opt-hf
+- Model: Qwen/Qwen4-35B-A3B
+- Category: other
+- Reference row: custom text-only offline GRPO
+- Best-use tracks: modal
+- Team lead: @ajayjagan2511
+- Branch of the public fork that holds the final code: qwen4-opt-hf
 
 ## What changed and why
 
-<!-- Three to six sentences: what you changed, where in Halo, and why it is better. -->
+DataLoader workers gather frozen n-gram rows while the GPUs train on earlier batches. The decoder skips padding in eligible expert blocks, and the output head projects only positions that predict attended completions. We restore the padded score layout for the original loss. We also reuse attention metadata and batch gradient and optimizer operations.
 
 ## Result
 
-<!-- The headline number without and with your change, the unit, and the conditions that fix it: GPU type and
-count, model, sequence length, batch size, seed, repeats. Then one line per measured point, slowdowns included. -->
+**5.8834 → 8.6895 samples/s/GPU (+47.69%)** on the one measured point. We used EP2, four examples per GPU, prompt and completion caps of 512 and 6,144, and seed 42. Each rate is the median of three launches covering updates 6–20 of 20. [All launches and training checks](qualification/README.md).
 
 ## How to reproduce
 
+Use the public Halo Blackwell 1.3.1 image on one two-B200 node. Allow 5 minutes for the cold command. Save the command once from the submitted checkout. Run the second line from both checkout roots, following the six-launch order in the qualification report.
+
 ```bash
-# the one command from run.command in submission.yaml
+python -c 'import pathlib,yaml; print(yaml.safe_load(pathlib.Path("competition/submission.yaml").read_text())["run"]["command"])' > /tmp/qwen4-run.sh
+bash /tmp/qwen4-run.sh
 ```
 
-<!-- GPUs it needs, the GPU type you measured on, and how many minutes it takes. -->
+## Reuse and limitations
 
-## What it builds on
-
-<!-- Anyone else's published work you reused, with links, or "nothing". The same entries as builds_on. -->
-
-## Limits
-
-<!-- Where it does not help, what it costs, what you did not test. -->
+We built on White Circle Halo and used Qwen4 and UltraFeedback. Only text offline GRPO was measured. Median peak allocated memory changed by +0.11 GiB and reserved by +7.74 GiB. Median first-step gradient norm changed by +2.43%. Time to the first step increased by 0.092 s. Long-run convergence and bitwise GPU equivalence are unverified. A separate opt-in FLA check failed and the general sparse attention suite timed out. [Test coverage](qualification/README.md#additional-validation).
 
 ## Acknowledgment
 
-<!-- Filled once per participant, after reading the Competition Terms and the README of this branch. -->
-
-- Rules read and accepted by: <!-- @github-handle, YYYY-MM-DD -->
+- Rules read and accepted by: @ajayjagan2511, 2026-12-06
+- Rules read and accepted by: @Adex1927, 2026-12-06

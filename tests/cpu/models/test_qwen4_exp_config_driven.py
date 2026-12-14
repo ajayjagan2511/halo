@@ -111,6 +111,49 @@ def test_the_selection_follows_the_indexer_config(model, monkeypatch):
     assert bool((selection.blocks >= 0).any()), "no query selected a block, so the row never went sparse"
 
 
+def test_model_passes_document_spans_to_qsa(model, monkeypatch):
+    ids = _ids(31, batch=2)
+    mask = torch.ones_like(ids)
+    mask[0, :5] = 0
+    mask[1, -7:] = 0
+    expected = _logits(model, ids, attention_mask=mask)
+
+    def unexpected_layer_lookup(*_args):
+        pytest.fail("QSA rebuilt the model's document spans")
+
+    monkeypatch.setattr(qsa, "row_documents", unexpected_layer_lookup)
+    actual = _logits(model, ids, attention_mask=mask)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+def test_model_reuses_selection_without_skipping_indexer_hooks(model, monkeypatch):
+    ids = _ids(6, batch=2)
+    attention = model.model.layers[3].self_attn
+    projected = []
+    select = qsa.select_qsa_keys
+
+    def require_shared_selection(*args, **kwargs):
+        selection = select(*args, **kwargs)
+        assert selection is kwargs["full_selection"]
+        assert selection.blocks is None
+        return selection
+
+    monkeypatch.setattr(qsa, "select_qsa_keys", require_shared_selection)
+    handle = attention.indexer.index_qk_proj.register_forward_hook(lambda *_: projected.append(True))
+    try:
+        expected = _logits(model, ids)
+    finally:
+        handle.remove()
+    assert projected
+
+    def unexpected_scoring(*_args, **_kwargs):
+        pytest.fail("QSA recomputed its fixed selection with an unhooked stock indexer")
+
+    monkeypatch.setattr(qsa, "_compute_selection", unexpected_scoring)
+    actual = _logits(model, ids)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
 def test_a_multi_head_indexer_key_is_refused(model):
     indexer = next(m for m in model.modules() if isinstance(m, type(model.model.layers[3].self_attn.indexer)))
     original = indexer.index_kv_heads

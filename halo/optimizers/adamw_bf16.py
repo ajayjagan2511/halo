@@ -232,6 +232,11 @@ def _flagged_fp32_operands(
     return torch.full((), -0.0, dtype=torch.float32, device=skip.device), *factors
 
 
+@functools.cache
+def _cached_sr_param_index(name: str) -> int:
+    return sr_param_index(name)
+
+
 def _divisibility(tensors: Sequence[Tensor]) -> tuple[bool, bool, bool, bool, bool]:
     """What Triton would mark divisible in a launch over ``tensors`` alone: the element count, each tensor's start."""
     divisor = _DIVISIBILITY.value
@@ -246,17 +251,25 @@ def _specialization(divisible: Iterable[tuple[bool, ...]]) -> dict[str, bool]:
     return dict(zip(_DIVISIBILITY_FLAGS, distinct.pop(), strict=True))
 
 
-def _fused_update(p: Tensor, name: str, state: dict, group: dict) -> _FusedUpdate:
+def _fused_update(
+    p: Tensor,
+    name: str,
+    state: dict,
+    group: dict,
+    *,
+    hparams: tuple[float, float, float, float, float, float, float, float] | None = None,
+) -> _FusedUpdate:
     tensors = (to_local(p), to_local(p.grad), to_local(state["exp_avg"]), to_local(state["exp_avg_sq"]))
     step = state["step"]
     # The kernel derives both noise streams from the first seed.
-    seed = sr_seed_pair(_SR_KEY, step, sr_param_index(name))[0]
-    beta1, beta2 = group["betas"]
-    hparams = (*_step_hparams(group, step), 1.0 - beta1, 1.0 - beta2)
+    seed = sr_seed_pair(_SR_KEY, step, _cached_sr_param_index(name))[0]
+    if hparams is None:
+        beta1, beta2 = group["betas"]
+        hparams = (*_step_hparams(group, step), 1.0 - beta1, 1.0 - beta2)
     return _FusedUpdate(p, tensors, hparams, seed, _divisibility(tensors))
 
 
-def _launch_tables(updates: Sequence[_FusedUpdate]) -> tuple[Tensor, Tensor, int]:
+def _launch_tables(updates: Sequence[_FusedUpdate], *, pin_memory: bool = False) -> tuple[Tensor, Tensor, int]:
     """The int64 index table, the fp32 scalar table (rounded from Python floats as the launcher rounds a float
     argument) and the total program count. An empty update owns no program."""
     # One launch shares each role's dtype, so the first update's tensors give every role's base and element size.
@@ -282,8 +295,13 @@ def _launch_tables(updates: Sequence[_FusedUpdate]) -> tuple[Tensor, Tensor, int
                 )
             column.append(byte_offset // size)
         num_programs += (n + per_program - 1) // per_program
-    index = torch.tensor(rows, dtype=torch.int64)
-    hparams = torch.tensor(list(zip(*(update.hparams for update in updates), strict=True)), dtype=torch.float32)
+    index = torch.tensor(rows, dtype=torch.int64, device="cpu", pin_memory=pin_memory)
+    hparams = torch.tensor(
+        list(zip(*(update.hparams for update in updates), strict=True)),
+        dtype=torch.float32,
+        device="cpu",
+        pin_memory=pin_memory,
+    )
     return index, hparams, num_programs
 
 
@@ -332,11 +350,13 @@ def _tensors_per_launch(device: torch.device) -> int:
 
 def _fused_adam_bf16_step(updates: Sequence[_FusedUpdate], grad_scale: Tensor | None, skip: Tensor | None) -> None:
     """Step non-empty ``updates``, at most :func:`_tensors_per_launch` sharing a group key, in one kernel launch."""
-    index, hparams, num_programs = _launch_tables(updates)
     device = updates[0].tensors[0].device
-    # A pageable copy would synchronize the stream at the step's head.
-    index = index.pin_memory().to(device, non_blocking=True)
-    hparams = hparams.pin_memory().to(device, non_blocking=True)
+    # Build directly in pinned storage. The allocator tracks outstanding copies before reusing the storage.
+    index, hparams, num_programs = _launch_tables(updates, pin_memory=device.type == "cuda")
+    if device.type != "cuda":
+        index, hparams = index.pin_memory(), hparams.pin_memory()
+    index = index.to(device, non_blocking=True)
+    hparams = hparams.to(device, non_blocking=True)
     _launch_fused(updates, index, hparams, num_programs, grad_scale, skip, _tensors_per_launch(device))
 
 
@@ -436,23 +456,40 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         # A full launch goes out at once, so the GPU starts on it while the host builds the rest.
         pending: dict[tuple, list[_FusedUpdate]] = defaultdict(list)
         fused_params = []
+        state_map = self.state
         for group in self.param_groups:
             # They carry the group's hyperparameters, so they live per group (and dtype).
-            flagged_operands: dict[torch.dtype, tuple[Tensor, ...]] = {}
+            flagged_operands: dict[tuple[int, torch.dtype], tuple[Tensor, ...]] = {}
+            step_hparams_cache: dict[int, tuple[float, float, float, float, float, float]] = {}
+            fused_hparams_cache: dict[int, tuple[float, float, float, float, float, float, float, float]] = {}
+            beta1, beta2 = group["betas"]
+            one_minus_beta1, one_minus_beta2 = 1.0 - beta1, 1.0 - beta2
+            fp32_batches: dict[tuple[int, torch.dtype, torch.device], list[tuple[Tensor, Tensor, Tensor, Tensor]]] = (
+                defaultdict(list)
+            )
             for p, name in zip(group["params"], group["param_names"], strict=True):
                 # A param with no grad counts too, so replicas whose grad presence differs agree on its seed's step.
-                state = self.state[p]
+                state = state_map[p]
                 if not state:
                     state["step"] = 0
                     state["exp_avg"] = torch.zeros_like(p)
                     state["exp_avg_sq"] = torch.zeros_like(p)
-                state["step"] += 1
+                step_num = state["step"] + 1
+                state["step"] = step_num
                 if p.grad is None:
                     continue
 
                 if p.dtype == torch.bfloat16 and self._use_triton and p.is_cuda:
                     fused_params.append(p)
-                    update = _fused_update(p, name, state, group)
+                    fh = fused_hparams_cache.get(step_num)
+                    if fh is None:
+                        sh = step_hparams_cache.get(step_num)
+                        if sh is None:
+                            sh = _step_hparams(group, step_num)
+                            step_hparams_cache[step_num] = sh
+                        fh = (*sh, one_minus_beta1, one_minus_beta2)
+                        fused_hparams_cache[step_num] = fh
+                    update = _fused_update(p, name, state, group, hparams=fh)
                     if not update.tensors[0].numel():
                         continue
                     launch = pending[update.group_key]
@@ -461,7 +498,11 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                         _fused_adam_bf16_step(launch, grad_scale, skip)
                         launch.clear()
                     continue
-                beta1, beta2, step_size, bc2_sqrt, eps, wd_factor = _step_hparams(group, state["step"])
+                sh = step_hparams_cache.get(step_num)
+                if sh is None:
+                    sh = _step_hparams(group, step_num)
+                    step_hparams_cache[step_num] = sh
+                g_beta1, g_beta2, step_size, bc2_sqrt, eps, wd_factor = sh
                 if p.dtype == torch.bfloat16:
                     _eager_adam_bf16_step(
                         p,
@@ -472,9 +513,9 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                         bc2_sqrt,
                         eps,
                         wd_factor,
-                        beta1,
-                        beta2,
-                        sr_seed_pair(_SR_KEY, state["step"], sr_param_index(name)),
+                        g_beta1,
+                        g_beta2,
+                        sr_seed_pair(_SR_KEY, step_num, _cached_sr_param_index(name)),
                         grad_scale,
                         skip,
                     )
@@ -486,21 +527,45 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                 exp_avg = to_local(state["exp_avg"])
                 exp_avg_sq = to_local(state["exp_avg_sq"])
                 grad_fp32 = _scaled_grad(to_local(p.grad), grad_scale).float()
-                ea_decay, easq_decay, p_decay, denom_eps = beta1, beta2, wd_factor, eps
+                fp32_batches[(step_num, p_data.dtype, p_data.device)].append((p_data, grad_fp32, exp_avg, exp_avg_sq))
+
+            for (step_num, p_dtype, _dev), items in fp32_batches.items():
+                g_beta1, g_beta2, step_size, bc2_sqrt, eps, wd_factor = step_hparams_cache[step_num]
+                p_list = [it[0] for it in items]
+                g_list = [it[1] for it in items]
+                ea_list = [it[2] for it in items]
+                easq_list = [it[3] for it in items]
                 if skip is not None:
-                    if p_data.dtype not in flagged_operands:
-                        flagged_operands[p_data.dtype] = _flagged_fp32_operands(
-                            skip, p_data.dtype, beta1, beta2, wd_factor, eps
+                    op_key = (step_num, p_dtype)
+                    if op_key not in flagged_operands:
+                        flagged_operands[op_key] = _flagged_fp32_operands(
+                            skip, p_dtype, g_beta1, g_beta2, wd_factor, eps
                         )
-                    skipped_grad, ea_decay, easq_decay, p_decay, denom_eps = flagged_operands[p_data.dtype]
+                    skipped_grad, ea_decay, easq_decay, p_decay, denom_eps = flagged_operands[op_key]
                     # A select, as a non-finite gradient survives multiplication by zero.
-                    grad_fp32 = torch.where(skip, skipped_grad, grad_fp32)
-                exp_avg.mul_(ea_decay).add_(grad_fp32, alpha=1.0 - beta1)
-                exp_avg_sq.mul_(easq_decay).addcmul_(grad_fp32, grad_fp32, value=1.0 - beta2)
-                if group["weight_decay"] != 0.0:
-                    p_data.mul_(p_decay)
-                denom = (exp_avg_sq.sqrt() / bc2_sqrt).add_(denom_eps)
-                p_data.addcdiv_(exp_avg, denom, value=-step_size)
+                    g_list = [torch.where(skip, skipped_grad, g) for g in g_list]
+                    n_items = len(items)
+                    torch._foreach_mul_(ea_list, [ea_decay] * n_items)
+                    torch._foreach_add_(ea_list, g_list, alpha=one_minus_beta1)
+                    torch._foreach_mul_(easq_list, [easq_decay] * n_items)
+                    torch._foreach_addcmul_(easq_list, g_list, g_list, value=one_minus_beta2)
+                    if group["weight_decay"] != 0.0:
+                        torch._foreach_mul_(p_list, [p_decay] * n_items)
+                    denom = torch._foreach_sqrt(easq_list)
+                    torch._foreach_div_(denom, bc2_sqrt)
+                    torch._foreach_add_(denom, [denom_eps] * n_items)
+                    torch._foreach_addcdiv_(p_list, ea_list, denom, value=-step_size)
+                else:
+                    torch._foreach_mul_(ea_list, g_beta1)
+                    torch._foreach_add_(ea_list, g_list, alpha=one_minus_beta1)
+                    torch._foreach_mul_(easq_list, g_beta2)
+                    torch._foreach_addcmul_(easq_list, g_list, g_list, value=one_minus_beta2)
+                    if group["weight_decay"] != 0.0:
+                        torch._foreach_mul_(p_list, wd_factor)
+                    denom = torch._foreach_sqrt(easq_list)
+                    torch._foreach_div_(denom, bc2_sqrt)
+                    torch._foreach_add_(denom, eps)
+                    torch._foreach_addcdiv_(p_list, ea_list, denom, value=-step_size)
 
         for launch in pending.values():
             if launch:

@@ -22,6 +22,7 @@ from trl import SFTConfig
 
 from halo.callbacks import gradient_checkpointing_plan as plan_callback
 from halo.callbacks.gradient_checkpointing_plan import (
+    AdaptiveMicrobatchGC,
     GradientCheckpointingPlanCallback,
     MemoryReader,
     StepMemoryProbe,
@@ -963,6 +964,58 @@ def _sft_main_rows(tmp_path, yaml_body: str, *, preprocessed_packed: bool | None
 def test_sft_hands_the_plan_the_rows_its_collator_builds(tmp_path, yaml_body, preprocessed_packed, vlm, packed_rows):
     captured = _sft_main_rows(tmp_path, yaml_body, preprocessed_packed=preprocessed_packed, vlm=vlm)
     assert captured == {"packed_rows": packed_rows, "multimodal_rows": vlm}
+
+
+def test_adaptive_microbatch_gc_observe_peak_spans_grad_accum_into_step_two(monkeypatch):
+    """With gradient_accumulation_steps > 1, prepare_microbatch + observe_peak must track optimizer steps so Step 2's
+    post-optimizer peak is still recorded after all microbatches of Step 1, while Step 3+ is ignored."""
+    layer = SimpleNamespace(gradient_checkpointing=True)
+    adaptive = object.__new__(AdaptiveMicrobatchGC)
+    adaptive._layers = [layer]
+    adaptive._num_layers = 1
+    adaptive._policies = [0, 1]
+    adaptive._ep_group_size = 1
+    adaptive._calibrated = False
+    adaptive._track_peak = True
+    adaptive._base_peak_bytes = 0
+    adaptive._total_device_bytes = 0
+    adaptive._active_policy = None
+    adaptive._bytes_per_tok_per_layer = 1
+
+    peak_value = 0
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _dev=0: SimpleNamespace(total_memory=1000))
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _dev=0: 50)
+    monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda _dev=0: peak_value)
+    monkeypatch.setattr(plan_callback, "rank_max", lambda values: list(values))
+    monkeypatch.setattr(plan_callback, "is_global_main_process", lambda: False)
+
+    # Step 1 (global_step=0): 4 accumulated microbatches precede the first optimizer update.
+    for peak in (60, 70, 75, 80):
+        peak_value = peak
+        adaptive.prepare_microbatch(16, global_step=0)
+        adaptive.observe_peak()
+    assert adaptive._base_peak_bytes == 80
+    assert adaptive._track_peak is True
+
+    # Step 2 (global_step=1): stays fully checkpointed so post-optimizer peak (e.g. AdamW states allocated)
+    # is captured without uncheckpointed activation spikes polluting _base_peak_bytes.
+    for peak in (110, 135, 130, 125):
+        peak_value = peak
+        assert adaptive.prepare_microbatch(16, global_step=1) == 1
+        adaptive.observe_peak()
+    assert adaptive._calibrated is False
+    assert adaptive._base_peak_bytes == 135
+    assert adaptive._track_peak is True
+
+    # Step 3+ (global_step >= 2): calibrates against the true checkpointed peak, relaxes GC, and ignores observe_peak.
+    peak_value = 200
+    assert adaptive.prepare_microbatch(16, global_step=2) == 0
+    adaptive.observe_peak()
+    assert adaptive._calibrated is True
+    assert adaptive._track_peak is False
+    assert adaptive._base_peak_bytes == 135
 
 
 if __name__ == "__main__":

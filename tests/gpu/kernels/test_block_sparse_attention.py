@@ -213,12 +213,18 @@ def test_empty_selections_attend_the_tail_only_and_nothing_goes_nan(dtype):
         (query, key, value),
         upstream,
     )
+    implicit = _gradients(
+        lambda q, k, v: kernel.block_sparse_attention(q, k, v, None, spans, ratio, scale),
+        (query, key, value),
+        upstream,
+    )
     truth = _gradients(
         _reference(blocks, spans, ratio, scale), [t.double() for t in (query, key, value)], upstream.double()
     )
     assert all(torch.isfinite(t).all() for t in (got[0], *got[1]))
     assert (got[0][0, :, 0] == 0).all() and (got[0][0, :, 5] == 0).all()
     _assert_close(got, truth, DTYPE_TOLERANCE[dtype])
+    _assert_close(implicit, truth, DTYPE_TOLERANCE[dtype])
 
 
 def test_negative_controls_fail_the_comparison():
@@ -305,9 +311,9 @@ def test_checkpointing_attends_the_forward_selection_and_matches_the_unchecked_r
     blocks_seen = []
     attend = sparse_attention.block_sparse_attention
 
-    def recording_attend(query, key, value, blocks, spans, ratio, scale):
+    def recording_attend(query, key, value, blocks, spans, ratio, scale, *, consecutive_blocks=False):
         blocks_seen.append((active_recompute_scope().is_recompute, blocks))
-        return attend(query, key, value, blocks, spans, ratio, scale)
+        return attend(query, key, value, blocks, spans, ratio, scale, consecutive_blocks=consecutive_blocks)
 
     sparse_attention.block_sparse_attention = recording_attend
     try:
@@ -389,7 +395,7 @@ def test_model_negative_control_a_wrong_selection_fails_the_comparison(model):
     tiled = _model_step(model, batch, "off")
     real = kernel.block_sparse_attention
 
-    def shifted(query, key, value, blocks, spans, ratio, scale):
+    def shifted(query, key, value, blocks, spans, ratio, scale, *, consecutive_blocks=False):
         return real(query, key, value, blocks.roll(1, dims=-1), spans, ratio, scale)
 
     with mock.patch.object(kernel, "block_sparse_attention", shifted):
@@ -416,7 +422,7 @@ def _compiled_binaries() -> int:
     return sum(len(fn.device_caches[device][0]) for fn in (kernel._forward_kernel, kernel._backward_kernel))
 
 
-def _launch(batch, length, config, dtype, layout="contiguous", index_dtype=torch.int16):
+def _launch(batch, length, config, dtype, layout="contiguous", index_dtype=torch.int16, *, consecutive_blocks=False):
     ratio, block_topk = config.indexer_compress_ratio, config.indexer_budget // config.indexer_compress_ratio
     blocks, spans = _recent_blocks(batch, length, ratio, block_topk)
     blocks = blocks.to(index_dtype)
@@ -429,7 +435,9 @@ def _launch(batch, length, config, dtype, layout="contiguous", index_dtype=torch
         flat = torch.randn(q.numel() + 1, device="cuda", dtype=dtype)
         q = flat[1:].view_as(q)
     q, k, v = (t.requires_grad_() for t in (q, k, v))
-    kernel.block_sparse_attention(q, k, v, blocks, spans, ratio, dim**-0.5).sum().backward()
+    kernel.block_sparse_attention(
+        q, k, v, blocks, spans, ratio, dim**-0.5, consecutive_blocks=consecutive_blocks
+    ).sum().backward()
 
 
 def _clear_kernel_caches() -> None:
@@ -447,6 +455,7 @@ def _step_lengths(config, dtype) -> None:
             _launch(1, length, config, dtype, layout)
     # Selection picks int32 block ids for a document past the int16 range, which no test row reaches.
     _launch(1, 513, config, dtype, index_dtype=torch.int32)
+    _launch(1, config.indexer_compress_ratio + 1, config, dtype, consecutive_blocks=True)
 
 
 def test_no_compile_after_the_warm_up_for_any_pack_length(

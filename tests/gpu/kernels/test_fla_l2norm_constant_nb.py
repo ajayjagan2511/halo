@@ -83,7 +83,9 @@ def check_one_binary_and_one_pick_for_every_bucket() -> None:
         tuner.fn.device_caches.clear()
         tuner.cache.clear()
     assert _binaries() == 0
+    rng_state = torch.cuda.get_rng_state()
     fla_launch.warm_fla_l2norm(torch.nn.ModuleList([_GatedDeltaRule()]))
+    assert torch.equal(torch.cuda.get_rng_state(), rng_state), "the warm-up consumed the training RNG"
     binaries, picks = _binaries(), [len(tuner.cache) for tuner in _tuners()]
     assert binaries > 0 and all(picks), "the warm-up compiled or tuned nothing"
     for dtype in (torch.bfloat16, torch.float16):

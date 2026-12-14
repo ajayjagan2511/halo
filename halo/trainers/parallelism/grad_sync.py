@@ -176,12 +176,34 @@ class GradientSyncMixin:
         fp32 = ep_cfg.fp32_grad_reduce
 
         if not ep_cfg.sweep_reduces_across_replicas:
-            # One EP group, its router averaged by the in-backward hook: the combine already summed every rank's
-            # tokens, so the experts take only the divide, with no collective. Per-tensor div_, whose CUDA kernel
-            # multiplies by the reciprocal unlike _foreach_div_'s true divide, is the rounding single-group expert
-            # grads train with.
+            # One EP group: the combine already summed every rank's tokens, so the experts take only the divide, with
+            # no collective. Per-tensor div_, whose CUDA kernel multiplies by the reciprocal unlike _foreach_div_'s
+            # true divide, is the rounding single-group expert grads train with.
             for grad in (param.grad for param in expert_params if param.grad is not None):
                 grad.div_(expert_divisor)
+            if getattr(ep_cfg, "_defer_router_grad_sync", False):
+                caches = getattr(self, "_param_id_caches", None)
+                cached = caches.get("deferred_router_params") if caches is not None else None
+                model = self._top_level_model()
+                if cached is not None and cached[0] is model:
+                    router_params = cached[1]
+                else:
+                    router_params = [
+                        param
+                        for layer in self._ep_layers()
+                        for _name, param in layer._dp_averaged_named_params()
+                        if param.requires_grad
+                    ]
+                    if caches is not None:
+                        caches["deferred_router_params"] = (model, router_params)
+                router_grads = [p.grad for p in agree_grad_presence(router_params, ep_cfg.dp_scope_group)]
+                reduce_grads_bucketed(
+                    router_grads,
+                    op=dist.ReduceOp.SUM,
+                    divisor=ep_cfg.stage_world_size,
+                    group=ep_cfg.dp_scope_group,
+                    fp32=fp32,
+                )
             return
 
         if replica_group is not None:
@@ -212,13 +234,18 @@ class GradientSyncMixin:
     def _classify_deferred_params(self, ep_cfg) -> tuple[list[nn.Parameter], list[nn.Parameter], list[nn.Parameter]]:
         """``(expert, world, replica)``: expert FFN shards (SUM over replicas, then the DP divide), router / replicated
         EP / plain non-expert params (AVG over the DP scope), and non-expert FSDP shards within the EP group
-        (``is_deferred_dp``: replica-group AVG)."""
+        (``is_deferred_dp``: replica-group AVG). Memoized in ``_param_id_caches`` so FSDP2 rewrapping clears it."""
+        model = self._top_level_model()
+        caches = getattr(self, "_param_id_caches", None)
+        cached = caches.get("deferred_params") if caches is not None else None
+        if cached is not None and cached[0] is model and cached[1] is ep_cfg:
+            return cached[2]
         expert_ids = self._get_sharded_expert_param_ids()
         ep_ids = self._get_ep_param_ids()
         expert_params: list[nn.Parameter] = []
         world_params: list[nn.Parameter] = []
         replica_params: list[nn.Parameter] = []
-        for name, param in self._top_level_model().named_parameters():
+        for name, param in model.named_parameters():
             if not param.requires_grad:
                 continue
             if id(param) in expert_ids:
@@ -235,7 +262,10 @@ class GradientSyncMixin:
                         f"'{name}'. This topology must not set is_deferred_dp."
                     )
                 replica_params.append(param)
-        return expert_params, world_params, replica_params
+        classified = (expert_params, world_params, replica_params)
+        if caches is not None:
+            caches["deferred_params"] = (model, ep_cfg, classified)
+        return classified
 
     def _non_expert_params(self, params) -> list[nn.Parameter]:
         """``params`` minus the rank-owned EP/ETP expert shards; selected structurally, never by rank-local grad

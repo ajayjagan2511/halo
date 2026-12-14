@@ -3,6 +3,7 @@ A patched module must survive ``torch.save``/``torch.load``; a fused-loss head m
 
 import functools
 import importlib
+import inspect
 import io
 from types import SimpleNamespace
 
@@ -17,6 +18,7 @@ from transformers.models.gpt_oss.modeling_gpt_oss import GptOssRMSNorm
 from transformers.models.laguna.modeling_laguna import LagunaRMSNorm
 from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import Qwen3_5MoeMLP
 from transformers.models.qwen3_moe.modeling_qwen3_moe import Qwen3MoeRMSNorm
+from transformers.models.qwen4_moe.modeling_qwen4_moe import Qwen4MoeTextRMSNorm
 
 from halo.model_loading.liger.family_specs import LIGER_FAMILY_SPECS
 from halo.model_loading.liger.fused_modules import (
@@ -114,22 +116,46 @@ def test_the_casting_mode_is_observable_in_bf16():
     assert llama_mismatch < gemma_mismatch, (llama_mismatch, gemma_mismatch)
 
 
+def _build_norm(cls: type, hidden_size: int, eps: float):
+    if "group_size" in inspect.signature(cls.__init__).parameters:
+        return cls(hidden_size, eps=eps)
+    return cls(hidden_size, eps)
+
+
+@pytest.mark.parametrize("group_size", [None, 24], ids=["ungrouped", "grouped"])
+@pytest.mark.parametrize(
+    ("act_dtype", "weight_dtype"),
+    [(torch.bfloat16, torch.bfloat16), (torch.float32, torch.float32), (torch.bfloat16, torch.float32)],
+)
+def test_qwen4_native_norm_matches_eager_grouped_and_ungrouped(group_size, act_dtype, weight_dtype):
+    torch.manual_seed(0)
+    eager = Qwen4MoeTextRMSNorm(96, group_size=group_size, eps=1e-6).to(weight_dtype)
+    native_cls = _native_rms_norm_class(Qwen4MoeTextRMSNorm, casting_mode="gemma", offset=1.0)
+    native = native_cls(96, group_size=group_size, eps=1e-6).to(weight_dtype)
+    _compare(eager, native, act_dtype)
+
+
 @pytest.mark.parametrize(
     "spec", [s for s in LIGER_FAMILY_SPECS if s.rms_norm_kernel == "native"], ids=lambda s: s.model_types[0]
 )
 def test_the_applier_installs_each_familys_casting_mode(spec):
     """Runs on a stand-in for the modeling module, leaving transformers' classes untouched."""
     module = importlib.import_module(spec.modeling_module)
-    staged = SimpleNamespace(__name__=module.__name__, **{name: getattr(module, name) for name in spec.rms_norm})
+    staged = SimpleNamespace(
+        __name__=module.__name__,
+        **{name: getattr(module, name) for name in spec.rms_norm + spec.gated_rms_norm},
+    )
     apply_fused_modules(staged, spec, {"rms_norm": True})
     other_mode = "llama" if spec.rms_norm_casting_mode == "gemma" else "gemma"
     torch.manual_seed(0)
     x = (torch.randn(64, 96) * 3).to(torch.bfloat16)
     for name in spec.rms_norm:
         eager_cls = getattr(module, name)
-        eager = eager_cls(96, 1e-6).to(torch.bfloat16)
-        installed = getattr(staged, name)(96, 1e-6).to(torch.bfloat16)
-        other = _native_rms_norm_class(eager_cls, casting_mode=other_mode)(96, 1e-6).to(torch.bfloat16)
+        eager = _build_norm(eager_cls, 96, 1e-6).to(torch.bfloat16)
+        installed = _build_norm(getattr(staged, name), 96, 1e-6).to(torch.bfloat16)
+        other = _build_norm(
+            _native_rms_norm_class(eager_cls, casting_mode=other_mode, offset=spec.rms_norm_offset), 96, 1e-6
+        ).to(torch.bfloat16)
         assert type(installed) is not eager_cls, f"{name}: the applier installed no native norm"
         with torch.no_grad():
             eager.weight.uniform_(0.3, 3.0)
