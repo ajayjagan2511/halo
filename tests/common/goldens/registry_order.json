@@ -553,10 +553,12 @@
     "qwen3_5_moe_text"
    ],
    "modeling_module": "transformers.models.qwen3_5_moe.modeling_qwen3_5_moe",
-   "rms_norm": [],
-   "rms_norm_casting_mode": "llama",
-   "rms_norm_offset": 0.0,
-   "rms_norm_kernel": "liger",
+   "rms_norm": [
+    "Qwen3_5MoeRMSNorm"
+   ],
+   "rms_norm_casting_mode": "gemma",
+   "rms_norm_offset": 1.0,
+   "rms_norm_kernel": "native",
    "gated_rms_norm": [
     "Qwen3_5MoeRMSNormGated"
    ],
@@ -571,7 +573,8 @@
    "remote_classes": [],
    "delegates_to_upstream": true,
    "upstream_off": [
-    "swiglu"
+    "swiglu",
+    "rms_norm"
    ]
   },
   {
@@ -605,12 +608,16 @@
     "qwen4_exp_text"
    ],
    "modeling_module": "transformers.models.qwen4_exp.modeling_qwen4_exp",
-   "rms_norm": [],
-   "rms_norm_casting_mode": "llama",
-   "rms_norm_offset": 0.0,
-   "rms_norm_kernel": "liger",
+   "rms_norm": [
+    "Qwen4ExpTextRMSNorm"
+   ],
+   "rms_norm_casting_mode": "gemma",
+   "rms_norm_offset": 1.0,
+   "rms_norm_kernel": "native",
    "gated_rms_norm": [],
-   "glu_mlp": [],
+   "glu_mlp": [
+    "Qwen4ExpTextMLP"
+   ],
    "causal_lm": [
     "Qwen4ExpForCausalLM"
    ],
@@ -627,12 +634,16 @@
     "qwen4_moe_text"
    ],
    "modeling_module": "transformers.models.qwen4_moe.modeling_qwen4_moe",
-   "rms_norm": [],
-   "rms_norm_casting_mode": "llama",
-   "rms_norm_offset": 0.0,
-   "rms_norm_kernel": "liger",
+   "rms_norm": [
+    "Qwen4MoeTextRMSNorm"
+   ],
+   "rms_norm_casting_mode": "gemma",
+   "rms_norm_offset": 1.0,
+   "rms_norm_kernel": "native",
    "gated_rms_norm": [],
-   "glu_mlp": [],
+   "glu_mlp": [
+    "Qwen4MoeTextMLP"
+   ],
    "causal_lm": [
     "Qwen4MoeForCausalLM"
    ],
