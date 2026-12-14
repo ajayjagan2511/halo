@@ -229,7 +229,7 @@ agents:
   - {name: "OpenAI Codex", model: "GPT-6"}
   - {name: "Antigravity", model: "Gemini Neon"}
   - {name: "OpenAI Codex review assistant", model: "gpt-6.2-sol"}
-notes: "Custom Halo 1.3.1 point. The median launch rate rose by 47.69% with gains truncated to two decimals. The command embeds the recipe for both revisions. The qualification directory includes all six recordings, per-step logs and the numerical comparison."
+notes: "Custom Halo 1.3.1 text-only offline GRPO point. No reference row exists for Qwen4 at this base. The median launch rate rose by 47.69% with gains truncated to two decimals. The command embeds the recipe for both revisions. The qualification directory includes all six recordings, per-step logs and the numerical comparison."
 limitations: "Only text offline GRPO was measured. Median peak allocated memory changed by +0.11 GiB and reserved by +7.74 GiB. Median first-step gradient norm changed by +2.43%. Long-run convergence and bitwise GPU equivalence are unverified. Median time to the first step increased by 0.092 s. The optional fixed-NB FLA test failed its FP32 backward comparison. Forward and independent-gradient replays matched in the one-row diagnostic. Three general LoRA or FSDP2 checks failed when copying a model that retained a CUDA event. See qualification for all test results."
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
