@@ -1,0 +1,23 @@
+{
+  "case": "residual-qwen4",
+  "side": "release",
+  "file": "kernels/test_gated_residual_kernels.py",
+  "args": [
+    "--shapes",
+    "qwen4"
+  ],
+  "rc": 0,
+  "seconds": 18.62702963600003,
+  "valid": true,
+  "payload": {
+    "status": "pass",
+    "checks": {
+      "qwen4_matches_fp64[torch.float32]": true,
+      "qwen4_matches_fp64[torch.bfloat16]": true,
+      "qwen4_matches_fp64[torch.float16]": true,
+      "qwen4_no_compile_after_warm_up": true
+    },
+    "metrics": {}
+  },
+  "diagnostic_ok": true
+}

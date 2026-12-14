@@ -1,5 +1,7 @@
 # Matched Qwen4 measurements
 
+[Article](space/index.html) · [Launch table](launches.csv) · [Step distribution](distribution.csv) · [Paired steps](matched-steps.csv) · [All updates](steps.csv) · [Startup and memory](operations.md) · [Operational measurements](paired-operations.csv)
+
 We ran a custom offline GRPO point on one pair of NVIDIA B200 GPUs using Halo 1.3.1. There is no Qwen4 row in the reference kit at this base. These are our measurements. White Circle measures the submitted code separately.
 
 | Launch | Samples/s/GPU | Timed window (s) | Full command (s) | Peak allocated (GiB) | Evidence |
@@ -65,8 +67,16 @@ The [single-B200 test results](gpu-checks.json) come from a separate job on the 
 | FLA L2 normalization, fixed NB | 3 passed, 1 failed | The stock comparison reported relative error 0.545177 on one FP32 row with tolerance 0.000001. The assertion does not distinguish forward from backward. |
 | General block sparse attention | Timed out | The job reached its time allowance before the suite emitted a verdict. |
 
-The test compares the same revision with the option off and on. Its “stock” arm does not check out upstream Halo. The FLA suite sets `HALO_FLA_L2NORM_FIXED_NB` explicitly. The training command does not request that option and the code defaults to off. The runtime environment value was not recorded. No matching GPU run of that standalone test on the stock revision is available, so the source of the discrepancy remains open. Residual kernels, permutation, grouped matrix multiplication and AdamW were queued but did not start. The full multi-GPU suite was outside this check.
+The test compares the same revision with the option off and on. Its “stock” arm does not check out upstream Halo. The FLA suite sets `HALO_FLA_L2NORM_FIXED_NB` explicitly. The training command does not request that option and the code defaults to off. The runtime environment value was not recorded. The first job timed out before the residual, permutation, grouped matrix multiplication and AdamW tests. The full multi-GPU suite was outside this check.
 
 The 16 changed CPU test files on Linux ARM yielded 426 passed, seven skipped and five failed. Two packed-attention gradient checks exceeded tolerance by the same amounts on both revisions. Three cases required uncached Ling or Ring model configs on both. The seven skips also needed remote fixtures. This local run used CPU Torch and a compatible NumPy 2.3.5 overlay. The wider local conventions run also had dependency, fixture and numerical failures, including a GPT-OSS gradient check reproduced on stock.
 
 The Liger registry snapshot was stale on the candidate. Regenerating the test fixture with Halo's registry generator updated only the deliberate Qwen3.5 MoE and two Qwen4 family settings. The focused registry, Liger and native normalization rerun against the regenerated fixture passed 161 tests and skipped seven remote fixtures. No training implementation, threshold or benchmark inputs were changed during this validation.
+
+## Follow-up on one B200
+
+The separate single-B200 comparison found the fixed-NB flag unset and effectively false on both revisions at entry. The test explicitly enables it. The measured command leaves the option off by default. Its historical worker did not record the inherited setting.
+
+- [Stock suite](checks/fla-base.json) passed. [Release suite](checks/fla-release.json) passed three of four checks. The strict test fails on the one-row FP32 backward result with relative error 0.389717, reference norm 2.136e-7 and absolute L2 difference 8.323e-8. A further diagnostic found another relative mismatch at 65,536 rows. The prior job had already flagged the one-row check.
+- [Launch replays](checks/fla-release-diagnostics.json) reproduced both paths bit-for-bit. The one-row forward output and a separate independent-gradient backward comparison were identical. With the same chosen launch settings, changing NB alone gave identical results. With different launch settings, the test gradient can change even on [official Halo](checks/fla-base-diagnostics.json). The test sets the upstream gradient equal to the normalized input's source. This leaves a near-zero true gradient, which makes the relative check highly sensitive to rounding.
+- The official assertion and threshold are unchanged. All Qwen4 sparse checks and [four Qwen4 residual checks](checks/residual-qwen4.json) passed. The focused registry, Liger and normalization CPU rerun passed 161 with seven skipped. The broader CPU issues are documented in the timing evidence. The [general sparse suite](checks/sparse-core.json) passed 53 of 54 checks. The FSDP2 case stopped before projection when copying a model containing an event. It cannot establish FSDP2 parity.

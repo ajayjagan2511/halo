@@ -1,0 +1,30 @@
+{
+  "case": "moe-permute",
+  "side": "release",
+  "file": "kernels/test_moe_permute.py",
+  "args": [],
+  "rc": 0,
+  "seconds": 13.883083340999974,
+  "valid": true,
+  "payload": {
+    "status": "pass",
+    "checks": {
+      "weighted_unpermute_matches_index_add[torch.float32-517x8x2816]": true,
+      "weighted_unpermute_matches_index_add[torch.float32-64x4x100]": true,
+      "weighted_unpermute_matches_index_add[torch.float32-33x8x1025]": true,
+      "weighted_unpermute_matches_index_add[torch.bfloat16-517x8x2816]": true,
+      "weighted_unpermute_matches_index_add[torch.bfloat16-64x4x100]": true,
+      "weighted_unpermute_matches_index_add[torch.bfloat16-33x8x1025]": true,
+      "weighted_unpermute_takes_strided_inputs": true,
+      "weights_needing_no_grad_keep_no_expert_outputs[torch.float32]": true,
+      "weights_needing_no_grad_keep_no_expert_outputs[torch.bfloat16]": true,
+      "gather_reduce_sums_only_real_rows": true,
+      "gather_reduce_takes_a_strided_weight": true,
+      "empty_dispatch": true,
+      "one_compile_serves_every_row_count": true,
+      "one_backward_compile_serves_every_gradient_row_stride": true
+    },
+    "metrics": {}
+  },
+  "diagnostic_ok": true
+}

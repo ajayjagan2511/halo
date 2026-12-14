@@ -1,0 +1,23 @@
+{
+  "case": "grouped-mm",
+  "side": "release",
+  "file": "kernels/test_grouped_mm_empty_groups.py",
+  "args": [],
+  "rc": 0,
+  "seconds": 18.44567834399993,
+  "valid": true,
+  "payload": {
+    "status": "pass",
+    "checks": {
+      "forward_matches_the_per_expert_loop": true,
+      "empty_expert_gets_an_allocated_all_zero_weight_gradient": true,
+      "gradients_match_the_per_expert_loop": true,
+      "single_expert_holding_every_token": true,
+      "int64_offsets_normalized_by_the_wrapper": true,
+      "precision_dispatch_survives_empty_groups": true,
+      "zero_total_tokens_with_a_broadcast_grad": true
+    },
+    "metrics": {}
+  },
+  "diagnostic_ok": true
+}

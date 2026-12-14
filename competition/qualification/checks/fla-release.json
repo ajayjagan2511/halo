@@ -1,0 +1,20 @@
+{
+  "case": "fla-release",
+  "side": "release",
+  "file": "kernels/test_fla_l2norm_constant_nb.py",
+  "args": [],
+  "rc": 1,
+  "seconds": 200.725743522,
+  "valid": false,
+  "payload": {
+    "status": "fail",
+    "checks": {
+      "stock_compiles_per_bucket": true,
+      "one_binary_and_one_pick": true,
+      "values_match_stock": false,
+      "negative_control": true
+    },
+    "metrics": {}
+  },
+  "diagnostic_ok": true
+}
